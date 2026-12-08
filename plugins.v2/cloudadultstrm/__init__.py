@@ -47,9 +47,9 @@ class CloudAdultStrm(_PluginBase):
     """115 成人 STRM 自动化管家（云端入箱清洗 + Emby 删片联动清 115 + 健康巡检）。"""
 
     plugin_name = "115成人STRM管家"
-    plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
+    plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "2.0.1"
+    plugin_version = "2.0.2"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -68,7 +68,7 @@ class CloudAdultStrm(_PluginBase):
     # Module 1: Cloud Organizer
     _organize_enabled: bool = False
     _organize_dry_run: bool = True
-    _organize_cron: str = "*/5 * * * *"
+    _organize_cron: str = "0 16 * * *"
     _small_ad_mb: int = 40
     _extra_keep_tokens: str = ""
     _extra_junk_keywords: str = ""
@@ -83,14 +83,14 @@ class CloudAdultStrm(_PluginBase):
 
     # Module 3: Health Inspector
     _inspect_enabled: bool = False
-    _inspect_cron: str = "30 2 * * *"
+    _inspect_cron: str = "0 15 * * *"
     _inspect_ignore_keywords: str = "behind the scenes,-cd2,-cd3"
     _inspect_only_on_issue: bool = True
 
     # Module 4 (v2.0): AVdb LTX Crack Upgrader
     _ltx_enabled: bool = False
     _ltx_dry_run: bool = True
-    _ltx_cron: str = "30 3 * * *"
+    _ltx_cron: str = "30 15 * * *"
     _avdb_url: str = ""
     _avdb_user: str = ""
     _avdb_pass: str = ""
@@ -130,7 +130,7 @@ class CloudAdultStrm(_PluginBase):
         # Module 1
         self._organize_enabled = bool(config.get("organize_enabled", False))
         self._organize_dry_run = bool(config.get("organize_dry_run", True))
-        self._organize_cron = (config.get("organize_cron") or "*/5 * * * *").strip()
+        self._organize_cron = (config.get("organize_cron") or "0 16 * * *").strip()
         self._small_ad_mb = int(config.get("small_ad_mb") or 40)
         self._extra_keep_tokens = config.get("extra_keep_tokens") or ""
         self._extra_junk_keywords = config.get("extra_junk_keywords") or ""
@@ -145,14 +145,14 @@ class CloudAdultStrm(_PluginBase):
 
         # Module 3
         self._inspect_enabled = bool(config.get("inspect_enabled", False))
-        self._inspect_cron = (config.get("inspect_cron") or "30 2 * * *").strip()
+        self._inspect_cron = (config.get("inspect_cron") or "0 15 * * *").strip()
         self._inspect_ignore_keywords = config.get("inspect_ignore_keywords") or "behind the scenes,-cd2,-cd3"
         self._inspect_only_on_issue = bool(config.get("inspect_only_on_issue", True))
 
         # Module 4 (v2.0): AVdb LTX Crack Upgrader
         self._ltx_enabled = bool(config.get("ltx_enabled", False))
         self._ltx_dry_run = bool(config.get("ltx_dry_run", True))
-        self._ltx_cron = (config.get("ltx_cron") or "30 3 * * *").strip()
+        self._ltx_cron = (config.get("ltx_cron") or "30 15 * * *").strip()
         self._avdb_url = (config.get("avdb_url") or "").strip()
         self._avdb_user = (config.get("avdb_user") or "").strip()
         self._avdb_pass = config.get("avdb_pass") or ""
@@ -324,7 +324,7 @@ class CloudAdultStrm(_PluginBase):
             if stats.moved or stats.quarantined or stats.errors:
                 mode_tag = "【演练】" if self._organize_dry_run else ""
                 lines = [
-                    f"搬运入箱：{stats.moved} | 清垃圾：{stats.deleted} | 撞名跳过：{stats.exists}",
+                    f"清洗转移：{stats.moved} | 清垃圾：{stats.deleted} | 撞名跳过：{stats.exists}",
                     f"隔离待处理：{stats.quarantined} | 未识别：{stats.unparsed} | 报错：{stats.errors}",
                 ]
                 q_items = [e["src"] for e in stats.events if e["action"] in ("QUARANTINE", "UNPARSED")][:5]
@@ -399,7 +399,7 @@ class CloudAdultStrm(_PluginBase):
             services.append(
                 {
                     "id": "CloudAdultStrm_organize",
-                    "name": "115成人STRM · 云端入箱整理",
+                    "name": "115成人STRM · 云端清洗转移",
                     "trigger": CronTrigger.from_crontab(self._organize_cron),
                     "func": self.run_organize_task,
                     "kwargs": {},
@@ -524,7 +524,7 @@ class CloudAdultStrm(_PluginBase):
                         "props": {"model": "_tabs", "color": "primary", "grow": True},
                         "content": [
                             {"component": "VTab", "props": {"value": "base", "class": "text-none"}, "text": "连接与目录"},
-                            {"component": "VTab", "props": {"value": "organize", "class": "text-none"}, "text": "云端整理入箱"},
+                            {"component": "VTab", "props": {"value": "organize", "class": "text-none"}, "text": "云端清洗转移"},
                             {"component": "VTab", "props": {"value": "delete", "class": "text-none"}, "text": "Emby 删片清 115"},
                             {"component": "VTab", "props": {"value": "inspect", "class": "text-none"}, "text": "媒体库健康巡检"},
                             {"component": "VTab", "props": {"value": "ltx", "class": "text-none"}, "text": "LTX 破解洗版"},
@@ -588,9 +588,9 @@ class CloudAdultStrm(_PluginBase):
                                                         "component": "VTextField",
                                                         "props": {
                                                             "model": "cloud_staging_root",
-                                                            "label": "① 115 云端下载暂存目录",
+                                                            "label": "① 115 云端下载目录",
                                                             "placeholder": "/115open/云下载/adult",
-                                                            "hint": "AVdb / 115 刚下完、带广告杂文件的待整理根目录",
+                                                            "hint": "AVdb / 115 刚下完、带广告杂文件的原始目录",
                                                             "persistent-hint": True,
                                                         },
                                                     }
@@ -604,9 +604,9 @@ class CloudAdultStrm(_PluginBase):
                                                         "component": "VTextField",
                                                         "props": {
                                                             "model": "cloud_inbox_root",
-                                                            "label": "② 115 云端干净入箱目录",
+                                                            "label": "② 115 云端待刮削目录",
                                                             "placeholder": "/115open/media/adult/inbox",
-                                                            "hint": "洗完广告改好名后，供 OneStrm 生成 STRM 的云端根目录",
+                                                            "hint": "洗完广告改好名后，供 OneStrm 生成 STRM 的云端目录",
                                                             "persistent-hint": True,
                                                         },
                                                     }
@@ -626,9 +626,9 @@ class CloudAdultStrm(_PluginBase):
                                                         "component": "VTextField",
                                                         "props": {
                                                             "model": "local_inbox_root",
-                                                            "label": "③ 本地入箱 STRM 目录（MP视角）",
+                                                            "label": "③ 本地待刮削 STRM 目录（MP视角）",
                                                             "placeholder": "/strm/adult/inbox",
-                                                            "hint": "OneStrm 输出的本地入箱 STRM 根目录",
+                                                            "hint": "OneStrm 生成的原版 STRM 根目录（供刮削器硬链读取）",
                                                             "persistent-hint": True,
                                                         },
                                                     }
@@ -748,7 +748,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "自动扫描 115 云端下载目录：提纯番号/片名、清理广告杂文件，通过 WebDAV 云端秒移进干净入箱目录（全程不挂 FUSE、不读视频流、绝不删云端文件夹）。",
+                                                            "text": "自动扫描 115 云端下载目录：提纯番号/片名、清理广告杂文件，通过 WebDAV 云端秒移进待刮削目录（全程不挂 FUSE、不读视频流、绝不删云端文件夹）。",
                                                         },
                                                     }
                                                 ],
@@ -758,9 +758,9 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_enabled", "label": "开启定时云端整理"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_enabled", "label": "开启定时云端清洗转移"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_dry_run", "label": "演练模式（只出报告，不真搬删）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "整理执行周期", "placeholder": "*/5 * * * *"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "清洗转移周期", "placeholder": "0 16 * * *"}}]},
                                         ],
                                     },
                                     {
@@ -792,7 +792,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "warning",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "在 Emby / Jellyfin 看完片直接点删除后，自动精准删除对应的 115 源文件与本地入箱 STRM。内置 4 重防误删护栏：路径白名单 + 冷却洗版避让 + 硬链数=1 校验 + 批量删除自动熔断。",
+                                                            "text": "在 Emby / Jellyfin 看完片直接点删除后，自动精准删除对应的 115 源文件与本地待刮削 STRM。内置 4 重防误删护栏：路径白名单 + 冷却洗版避让 + 硬链数=1 校验 + 批量删除自动熔断。",
                                                         },
                                                     }
                                                 ],
@@ -836,7 +836,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "定时只读核对「入箱 STRM ↔ 成品库硬链 ↔ NFO / 封面图」三端是否完整，同时刷新本地 Inode 硬链索引库（供 Emby 删片时毫秒反查 115 源文件）。",
+                                                            "text": "定时只读核对「待刮削 STRM ↔ 成品库硬链 ↔ NFO / 封面图」三端是否完整，同时刷新本地 Inode 硬链索引库（供 Emby 删片时毫秒反查 115 源文件）。",
                                                         },
                                                     }
                                                 ],
@@ -848,7 +848,7 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "inspect_enabled", "label": "开启定时健康巡检"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "inspect_only_on_issue", "label": "仅发现异常时发送通知"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "inspect_cron", "label": "巡检执行周期", "placeholder": "30 2 * * *"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "inspect_cron", "label": "巡检执行周期", "placeholder": "0 15 * * *"}}]},
                                         ],
                                     },
                                     {
@@ -891,7 +891,7 @@ class CloudAdultStrm(_PluginBase):
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_enabled", "label": "开启定时 LTX 洗版"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_dry_run", "label": "演练模式（不真推不真删）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "保存后立即扫描一次"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "ltx_cron", "label": "洗版扫描周期", "placeholder": "30 3 * * *"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "ltx_cron", "label": "洗版扫描周期", "placeholder": "30 15 * * *"}}]},
                                         ],
                                     },
                                     {
@@ -922,7 +922,7 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_search_keywords", "label": "AVdb LTX 资源识别关键词", "placeholder": "LTX", "hint": "全站按标题关键词识别 LTX（覆盖 LTX 栏目、色花堂、x1080x），入箱时自动补 -LTX", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_search_keywords", "label": "AVdb LTX 资源识别关键词", "placeholder": "LTX", "hint": "全站按标题关键词识别 LTX（覆盖 LTX 栏目、色花堂、x1080x），转移时自动补 -LTX", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "ltx_already_keywords", "label": "已是 LTX 新版免升级词", "placeholder": "LTX,LTX破解", "hint": "成品库文件名命中则跳过", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [{"component": "VTextField", "props": {"model": "ltx_old_crack_keywords", "label": "老破解识别关键词（逗号分隔）", "placeholder": "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK", "hint": "带这些词的归为老破解（受入库时间分界控制）；都不带的归为有码未破解", "persistent-hint": True}}]},
                                         ],
@@ -957,7 +957,7 @@ class CloudAdultStrm(_PluginBase):
             "zone_rules": "",
             "organize_enabled": False,
             "organize_dry_run": True,
-            "organize_cron": "*/5 * * * *",
+            "organize_cron": "0 16 * * *",
             "small_ad_mb": 40,
             "extra_keep_tokens": "",
             "extra_junk_keywords": DEFAULT_EXTRA_JUNK_KEYWORDS,
@@ -969,11 +969,11 @@ class CloudAdultStrm(_PluginBase):
             "breaker_max": 5,
             "inspect_enabled": False,
             "inspect_only_on_issue": True,
-            "inspect_cron": "30 2 * * *",
+            "inspect_cron": "0 15 * * *",
             "inspect_ignore_keywords": "behind the scenes,-cd2,-cd3",
             "ltx_enabled": False,
             "ltx_dry_run": True,
-            "ltx_cron": "30 3 * * *",
+            "ltx_cron": "30 15 * * *",
             "avdb_url": "",
             "avdb_user": "",
             "avdb_pass": "",
@@ -1047,7 +1047,7 @@ class CloudAdultStrm(_PluginBase):
                                                     "component": "tr",
                                                     "content": [
                                                         {"component": "th", "text": "分区"},
-                                                        {"component": "th", "text": "入箱 STRM"},
+                                                        {"component": "th", "text": "待刮削 STRM"},
                                                         {"component": "th", "text": "成品库 STRM"},
                                                         {"component": "th", "text": "元数据状态"},
                                                     ],
@@ -1159,14 +1159,16 @@ class CloudAdultStrm(_PluginBase):
 
         # 3. Organize audit table
         org_action_map = {
-            "MOVED": ("已搬运入箱", "success"),
-            "DRY_MOVE": ("演练拟搬运", "primary"),
+            "MOVED": ("已清洗转移", "success"),
+            "MOVE_OK": ("已清洗转移", "success"),
+            "DRY_MOVE": ("演练拟转移", "primary"),
             "DEL_JUNK": ("已清广告杂项", "info"),
             "DRY_DEL_JUNK": ("演练拟清杂", "info"),
             "QUARANTINE": ("异常名已隔离", "warning"),
             "DRY_QUARANTINE": ("演练拟隔离", "warning"),
             "UNPARSED": ("未识别跳过", "default"),
             "EXISTS": ("目标已存在", "default"),
+            "SKIP_EXISTS": ("目标已存在", "default"),
             "ERROR": ("执行报错", "error"),
         }
         if last_org or org_audit:
@@ -1196,8 +1198,8 @@ class CloudAdultStrm(_PluginBase):
                     }
                 )
             summary_text = (
-                f"最近整理：{last_org.get('time', '-')}（{'演练' if last_org.get('dry_run') else '正式'}）"
-                f" | 搬运 {last_org.get('moved', 0)} / 清垃圾 {last_org.get('deleted', 0)} / 隔离 {last_org.get('quarantined', 0)} / 报错 {last_org.get('errors', 0)}"
+                f"最近清洗转移：{last_org.get('time', '-')}（{'演练' if last_org.get('dry_run') else '正式'}）"
+                f" | 转移 {last_org.get('moved', 0)} / 清垃圾 {last_org.get('deleted', 0)} / 隔离 {last_org.get('quarantined', 0)} / 报错 {last_org.get('errors', 0)}"
             )
             sections.append(
                 {
