@@ -358,6 +358,149 @@ class TestCloudAdultStrm(unittest.TestCase):
         # Large full-length movie (>= 200MB) MUST NEVER be deleted even if title contains ad words
         self.assertFalse(is_junk_file("SSIS-123 澳门美女直播间.mp4", ".mp4", 3_500_000_000, "SSIS-123", "JP", 40, extras))
 
+    def test_ltx_version_classification_and_full_lifecycle(self):
+        from cloudadultstrm.ltx_upgrader import (
+            DEFAULT_LTX_ALREADY_KEYWORDS,
+            DEFAULT_OLD_CRACK_KEYWORDS,
+            LtxUpgrader,
+            LtxUpgradeStore,
+            classify_movie_version,
+            parse_csv_tokens,
+        )
+
+        ltx_kw = parse_csv_tokens(DEFAULT_LTX_ALREADY_KEYWORDS)
+        old_kw = parse_csv_tokens(DEFAULT_OLD_CRACK_KEYWORDS)
+        self.assertEqual(classify_movie_version("SSIS-123-LTX破解.strm", ltx_kw, old_kw), "ltx")
+        self.assertEqual(classify_movie_version("IPX-100-U.strm", ltx_kw, old_kw), "old_crack")
+        self.assertEqual(classify_movie_version("IPX-101-UC.strm", ltx_kw, old_kw), "old_crack")
+        self.assertEqual(classify_movie_version("IPX-102-无码破解.strm", ltx_kw, old_kw), "old_crack")
+        self.assertEqual(classify_movie_version("JUR-200-C.strm", ltx_kw, old_kw), "censored")
+        # Letter U inside code prefix MUST NOT falsely trigger -U crack detection
+        self.assertEqual(classify_movie_version("JUR-200.strm", ltx_kw, old_kw), "censored")
+
+        class FakeAVdb:
+            def __init__(self, articles, history):
+                self._articles = articles
+                self._history = set(history)
+                self.submitted = []
+
+            def list_ltx_articles(self):
+                return self._articles
+
+            def list_ltx_downloaded_numbers(self):
+                return set(self._history)
+
+            def submit_download(self, tid, downloader, save_path):
+                self.submitted.append((tid, downloader, save_path))
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "in" / "JP"
+            lib_dir = root / "lib" / "JP"
+            in_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+
+            # 1) JUR-200: censored movie (hardlinked from inbox)
+            in_jur = in_dir / "JUR-200-C.strm"
+            in_jur.write_text("http://192.168.1.100:18003/?pickcode=a&sha1=AAAA/media/adult/inbox/JP/JUR-200-C.mp4", encoding="utf-8")
+            lib_jur_dir = lib_dir / "JUR" / "JUR-200 女优 2025"
+            lib_jur_dir.mkdir(parents=True)
+            lib_jur = lib_jur_dir / "JUR-200-C.strm"
+            os.link(in_jur, lib_jur)
+            lib_jur.with_suffix(".nfo").write_text("<movie><dateadded>2026-08-01 10:00:00</dateadded></movie>", encoding="utf-8")
+
+            # 2) IPX-100: old_crack before cutoff 2026-11-03 -> should upgrade
+            in_ipx = in_dir / "IPX-100-U.strm"
+            in_ipx.write_text("http://192.168.1.100:18003/?pickcode=b&sha1=BBBB/media/adult/inbox/JP/IPX-100-U.mp4", encoding="utf-8")
+            lib_ipx_dir = lib_dir / "IPX" / "IPX-100 女优 2024"
+            lib_ipx_dir.mkdir(parents=True)
+            lib_ipx = lib_ipx_dir / "IPX-100-U.strm"
+            os.link(in_ipx, lib_ipx)
+            lib_ipx.with_suffix(".nfo").write_text("<movie><dateadded>2026-05-01 10:00:00</dateadded></movie>", encoding="utf-8")
+
+            # 3) IPX-200: old_crack AFTER cutoff 2026-11-03 -> must skip!
+            lib_ipx2_dir = lib_dir / "IPX" / "IPX-200 女优 2026"
+            lib_ipx2_dir.mkdir(parents=True)
+            lib_ipx2 = lib_ipx2_dir / "IPX-200-UC.strm"
+            lib_ipx2.write_text("http://192.168.1.100:18003/?pickcode=c&sha1=CCCC/media/adult/inbox/JP/IPX-200-UC.mp4", encoding="utf-8")
+            lib_ipx2.with_suffix(".nfo").write_text("<movie><dateadded>2026-11-20 10:00:00</dateadded></movie>", encoding="utf-8")
+
+            # 4) SSIS-300: already in AVdb LTX download history -> must skip!
+            lib_ssis_dir = lib_dir / "SSIS" / "SSIS-300 女优 2025"
+            lib_ssis_dir.mkdir(parents=True)
+            (lib_ssis_dir / "SSIS-300.strm").write_text("x", encoding="utf-8")
+
+            rule = ZoneRule(
+                "/115open/云下载/adult/JP",
+                "/115open/media/adult/inbox/JP",
+                str(in_dir),
+                str(lib_dir),
+                "/115media/adult/JP",
+                "JP",
+            )
+            idx = InodeIndex(root / "inode.db")
+            idx.rebuild([rule])
+            store = LtxUpgradeStore(root / "ltx.db")
+            dav = FakeDAV(
+                {
+                    "/115open/media/adult/inbox/JP": {"is_dir": True, "size": 0},
+                    "/115open/media/adult/inbox/JP/JUR-200-C.mp4": {"is_dir": False, "size": 4_000_000_000},
+                    "/115open/media/adult/inbox/JP/IPX-100-U.mp4": {"is_dir": False, "size": 4_000_000_000},
+                }
+            )
+            avdb = FakeAVdb(
+                articles={
+                    "JUR-200": [{"tid": 1001, "number": "JUR-200", "title": "JUR-200 LTX", "magnet": "", "size_bytes": None}],
+                    "IPX-100": [{"tid": 1002, "number": "IPX-100", "title": "IPX-100 LTX", "magnet": "", "size_bytes": None}],
+                    "IPX-200": [{"tid": 1003, "number": "IPX-200", "title": "IPX-200 LTX", "magnet": "", "size_bytes": None}],
+                    "SSIS-300": [{"tid": 1004, "number": "SSIS-300", "title": "SSIS-300 LTX", "magnet": "", "size_bytes": None}],
+                },
+                history={"SSIS-300"},
+            )
+
+            # Step 1: Dry-run finds JUR-200 (censored) + IPX-100 (old_crack < cutoff), skips IPX-200 & SSIS-300, submits 0!
+            up_dry = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=avdb, dav=dav,
+                dry_run=True, cutoff_date="2026-11-03", batch_limit=5,
+            )
+            r1 = up_dry.run()
+            self.assertEqual(r1.candidates_found, 2)
+            self.assertEqual(r1.dry_would_submit, 2)
+            self.assertEqual(r1.skipped_post_cutoff, 1)
+            self.assertEqual(r1.skipped_history, 1)
+            self.assertEqual(len(avdb.submitted), 0)
+
+            # Step 2: Live run submits JUR-200 & IPX-100 into rule.cloud_staging
+            up_live = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=avdb, dav=dav,
+                dry_run=False, cutoff_date="2026-11-03", batch_limit=5,
+            )
+            r2 = up_live.run()
+            self.assertEqual(r2.submitted, 2)
+            self.assertEqual(len(avdb.submitted), 2)
+            self.assertEqual(avdb.submitted[0][2], "/115open/云下载/adult/JP")
+            # Old files MUST still exist because new LTX hasn't landed yet!
+            self.assertTrue(lib_jur.exists())
+            self.assertIn("/115open/media/adult/inbox/JP/JUR-200-C.mp4", dav.tree)
+
+            # Step 3: New JUR-200-LTX破解.strm + valid NFO lands -> Phase A safely cleans ONLY old JUR-200!
+            new_jur = lib_jur_dir / "JUR-200-LTX破解.strm"
+            new_jur.write_text("http://192.168.1.100:18003/?pickcode=new&sha1=9999/media/adult/inbox/JP/JUR-200-LTX.mp4", encoding="utf-8")
+            new_jur.with_suffix(".nfo").write_text("<movie><title>JUR-200 LTX</title></movie>", encoding="utf-8")
+
+            r3 = up_live.run()
+            self.assertEqual(r3.completed_replacements, 1)
+            self.assertTrue(new_jur.exists())
+            self.assertFalse(lib_jur.exists())
+            self.assertFalse(in_jur.exists())
+            self.assertNotIn("/115open/media/adult/inbox/JP/JUR-200-C.mp4", dav.tree)
+            # IPX-100 new LTX hasn't landed -> old IPX-100 MUST remain untouched!
+            self.assertTrue(lib_ipx.exists())
+            self.assertIn("/115open/media/adult/inbox/JP/IPX-100-U.mp4", dav.tree)
+            self.assertEqual(store.get("JUR-200")["status"], "COMPLETED")
+            self.assertEqual(store.get("IPX-100")["status"], "SUBMITTED")
+
 
 if __name__ == "__main__":
     unittest.main()

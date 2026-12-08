@@ -21,9 +21,17 @@ from app.schemas.types import EventType, MessageType
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 
+from .avdb_client import AVdbClient, fetch_emby_dates_by_path
 from .deleter import SafeCloudDeleter
 from .inode_index import InodeIndex
 from .inspector import HealthInspector
+from .ltx_upgrader import (
+    DEFAULT_LTX_ALREADY_KEYWORDS,
+    DEFAULT_LTX_EXCLUDE_PREFIXES,
+    DEFAULT_OLD_CRACK_KEYWORDS,
+    LtxUpgrader,
+    LtxUpgradeStore,
+)
 from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
 from .organizer import CloudOrganizer
 from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS
@@ -36,9 +44,9 @@ class CloudAdultStrm(_PluginBase):
     """115 成人 STRM 自动化管家（云端入箱清洗 + Emby 删片联动清 115 + 健康巡检）。"""
 
     plugin_name = "115成人STRM管家"
-    plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检。"
+    plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "1.1.5"
+    plugin_version = "2.0.0"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -76,10 +84,32 @@ class CloudAdultStrm(_PluginBase):
     _inspect_ignore_keywords: str = "behind the scenes,-cd2,-cd3"
     _inspect_only_on_issue: bool = True
 
+    # Module 4 (v2.0): AVdb LTX Crack Upgrader
+    _ltx_enabled: bool = False
+    _ltx_dry_run: bool = True
+    _ltx_cron: str = "30 3 * * *"
+    _avdb_url: str = ""
+    _avdb_user: str = ""
+    _avdb_pass: str = ""
+    _avdb_token: str = ""
+    _avdb_downloader: str = "clouddrive"
+    _ltx_upgrade_censored: bool = True
+    _ltx_upgrade_old_crack: bool = True
+    _ltx_cleanup_old: bool = True
+    _ltx_cutoff_date: str = ""
+    _ltx_already_keywords: str = DEFAULT_LTX_ALREADY_KEYWORDS
+    _ltx_old_crack_keywords: str = DEFAULT_OLD_CRACK_KEYWORDS
+    _ltx_exclude_prefixes: str = DEFAULT_LTX_EXCLUDE_PREFIXES
+    _ltx_batch_limit: int = 5
+    _ltx_emby_url: str = ""
+    _ltx_emby_api_key: str = ""
+
     # Helpers
     _index: Optional[InodeIndex] = None
+    _ltx_store: Optional[LtxUpgradeStore] = None
     _deleter: Optional[SafeCloudDeleter] = None
     _organize_lock = threading.Lock()
+    _ltx_lock = threading.Lock()
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         config = config or {}
@@ -113,9 +143,30 @@ class CloudAdultStrm(_PluginBase):
         self._inspect_ignore_keywords = config.get("inspect_ignore_keywords") or "behind the scenes,-cd2,-cd3"
         self._inspect_only_on_issue = bool(config.get("inspect_only_on_issue", True))
 
-        # Initialize universal InodeIndex
+        # Module 4 (v2.0): AVdb LTX Crack Upgrader
+        self._ltx_enabled = bool(config.get("ltx_enabled", False))
+        self._ltx_dry_run = bool(config.get("ltx_dry_run", True))
+        self._ltx_cron = (config.get("ltx_cron") or "30 3 * * *").strip()
+        self._avdb_url = (config.get("avdb_url") or "").strip()
+        self._avdb_user = (config.get("avdb_user") or "").strip()
+        self._avdb_pass = config.get("avdb_pass") or ""
+        self._avdb_token = (config.get("avdb_token") or "").strip()
+        self._avdb_downloader = (config.get("avdb_downloader") or "clouddrive").strip()
+        self._ltx_upgrade_censored = bool(config.get("ltx_upgrade_censored", True))
+        self._ltx_upgrade_old_crack = bool(config.get("ltx_upgrade_old_crack", True))
+        self._ltx_cleanup_old = bool(config.get("ltx_cleanup_old", True))
+        self._ltx_cutoff_date = (config.get("ltx_cutoff_date") or "").strip()
+        self._ltx_already_keywords = config.get("ltx_already_keywords") or DEFAULT_LTX_ALREADY_KEYWORDS
+        self._ltx_old_crack_keywords = config.get("ltx_old_crack_keywords") or DEFAULT_OLD_CRACK_KEYWORDS
+        self._ltx_exclude_prefixes = config.get("ltx_exclude_prefixes") or DEFAULT_LTX_EXCLUDE_PREFIXES
+        self._ltx_batch_limit = max(1, int(config.get("ltx_batch_limit") or 5))
+        self._ltx_emby_url = (config.get("ltx_emby_url") or "").strip()
+        self._ltx_emby_api_key = (config.get("ltx_emby_api_key") or "").strip()
+
+        # Initialize SQLite stores
         data_dir = Path(self.get_data_path())
         self._index = InodeIndex(data_dir / "inode_index.db")
+        self._ltx_store = LtxUpgradeStore(data_dir / "ltx_upgrade.db")
 
         dav = self._build_dav()
         self._deleter = SafeCloudDeleter(
@@ -136,10 +187,12 @@ class CloudAdultStrm(_PluginBase):
         run_org_now = bool(config.get("run_organize_now", False))
         run_idx_now = bool(config.get("run_rebuild_index_now", False))
         run_ins_now = bool(config.get("run_inspect_now", False))
-        if run_org_now or run_idx_now or run_ins_now:
+        run_ltx_now = bool(config.get("run_ltx_now", False))
+        if run_org_now or run_idx_now or run_ins_now or run_ltx_now:
             config["run_organize_now"] = False
             config["run_rebuild_index_now"] = False
             config["run_inspect_now"] = False
+            config["run_ltx_now"] = False
             self.update_config(config)
             if run_idx_now:
                 threading.Thread(target=self.rebuild_inode_index, daemon=True).start()
@@ -147,6 +200,18 @@ class CloudAdultStrm(_PluginBase):
                 threading.Thread(target=self.run_organize_task, daemon=True).start()
             if run_ins_now:
                 threading.Thread(target=self.run_inspect_task, daemon=True).start()
+            if run_ltx_now:
+                threading.Thread(target=self.run_ltx_upgrade_task, daemon=True).start()
+
+    def _build_avdb(self) -> Optional[AVdbClient]:
+        if not self._avdb_url:
+            return None
+        return AVdbClient(
+            base_url=self._avdb_url,
+            username=self._avdb_user,
+            password=self._avdb_pass,
+            token=self._avdb_token,
+        )
 
     def _build_dav(self) -> Optional[WebDAVClient]:
         if not self._webdav_url:
@@ -318,7 +383,81 @@ class CloudAdultStrm(_PluginBase):
                     "kwargs": {},
                 }
             )
+        if self._ltx_enabled and self._ltx_cron:
+            services.append(
+                {
+                    "id": "CloudAdultStrm_ltx",
+                    "name": "115成人STRM · AVdb LTX 破解洗版",
+                    "trigger": CronTrigger.from_crontab(self._ltx_cron),
+                    "func": self.run_ltx_upgrade_task,
+                    "kwargs": {},
+                }
+            )
         return services
+
+    def run_ltx_upgrade_task(self) -> Optional[dict]:
+        if not self._rules or not self._ltx_store or not self._index:
+            return None
+        avdb = self._build_avdb()
+        if not avdb:
+            logger.warning("[CloudAdultStrm] LTX 洗版跳过：未配置 AVdb 地址")
+            return None
+        if not self._ltx_lock.acquire(blocking=False):
+            logger.info("[CloudAdultStrm] LTX 洗版任务已在运行，跳过本次并发触发")
+            return None
+        try:
+            # Refresh hardlink index so old_inbox/old_cloud snapshots stay fresh
+            self._index.rebuild(self._rules)
+            emby_dates: Dict[str, int] = {}
+            if self._ltx_emby_url and self._ltx_emby_api_key:
+                try:
+                    emby_dates = fetch_emby_dates_by_path(
+                        self._ltx_emby_url, self._ltx_emby_api_key
+                    )
+                except Exception as exc:
+                    logger.warning(f"[CloudAdultStrm] 读取 Emby 入库时间失败，将回退到 NFO/文件时间：{exc}")
+            upgrader = LtxUpgrader(
+                rules=self._rules,
+                store=self._ltx_store,
+                index=self._index,
+                avdb=avdb,
+                dav=self._build_dav(),
+                dry_run=self._ltx_dry_run,
+                upgrade_censored=self._ltx_upgrade_censored,
+                upgrade_old_crack=self._ltx_upgrade_old_crack,
+                cleanup_old_after_upgrade=self._ltx_cleanup_old,
+                cutoff_date=self._ltx_cutoff_date,
+                already_ltx_keywords=self._ltx_already_keywords,
+                old_crack_keywords=self._ltx_old_crack_keywords,
+                exclude_prefixes=self._ltx_exclude_prefixes,
+                downloader=self._avdb_downloader,
+                batch_limit=self._ltx_batch_limit,
+                emby_dates=emby_dates,
+                logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
+            )
+            report = upgrader.run()
+            summary = {
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "dry_run": self._ltx_dry_run,
+                **report.to_dict(),
+            }
+            self.save_data("last_ltx_summary", summary)
+            if report.submitted or report.dry_would_submit or report.completed_replacements or report.errors:
+                mode = "（演练模式）" if self._ltx_dry_run else ""
+                self._send_notify(
+                    f"115成人STRM管家 · LTX 破解洗版报告{mode}",
+                    f"扫描 JP 片库：{report.scanned_movies} 部\n"
+                    f"命中待升级：{report.candidates_found} 部（复核 {report.review_items} 部）\n"
+                    f"本次推送：{report.dry_would_submit if self._ltx_dry_run else report.submitted} 部\n"
+                    f"新版已入库并清理老版：{report.dry_would_cleanup_old if self._ltx_dry_run else report.completed_replacements} 部\n"
+                    f"异常：{report.errors} 条",
+                )
+            return summary
+        except Exception as exc:
+            logger.error(f"[CloudAdultStrm] LTX 洗版任务异常：{exc}")
+            return {"error": str(exc)}
+        finally:
+            self._ltx_lock.release()
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         zone_presets = ["JP", "EN", "CN", "KR", "VR"]
@@ -355,6 +494,7 @@ class CloudAdultStrm(_PluginBase):
                             {"component": "VTab", "props": {"value": "organize", "class": "text-none"}, "text": "云端整理入箱"},
                             {"component": "VTab", "props": {"value": "delete", "class": "text-none"}, "text": "Emby 删片清 115"},
                             {"component": "VTab", "props": {"value": "inspect", "class": "text-none"}, "text": "媒体库健康巡检"},
+                            {"component": "VTab", "props": {"value": "ltx", "class": "text-none"}, "text": "LTX 破解洗版"},
                         ],
                     },
                     {"component": "VDivider", "props": {"class": "mb-2"}},
@@ -686,6 +826,82 @@ class CloudAdultStrm(_PluginBase):
                                     },
                                 ],
                             },
+                            # ── Tab 5: LTX 破解洗版（AVdb 联动） ──
+                            {
+                                "component": "VWindowItem",
+                                "props": {"value": "ltx", "class": "pt-4 px-1"},
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-0"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "info",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "联动 AVdb 自动扫描 JP 成品库中的有码老片与早期老破解片，按批次推送 LTX 新破解版下载至云端暂存目录；确认新版入库且 NFO 完好后再安全清理老版（先立后破）。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_enabled", "label": "开启定时 LTX 洗版"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_dry_run", "label": "演练模式（不真推不真删）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "保存后立即扫描一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "ltx_cron", "label": "洗版扫描周期", "placeholder": "30 3 * * *"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "avdb_url", "label": "AVdb 服务地址", "placeholder": "http://192.168.1.100:8000", "hint": "仅联动 AVdb 查询 LTX 源与推送下载", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_user", "label": "AVdb 账号"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "avdb_pass", "label": "AVdb 密码", "type": "password"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VTextField", "props": {"model": "avdb_downloader", "label": "AVdb 下载器名", "placeholder": "clouddrive"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_upgrade_censored", "label": "升级有码未破解老片"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_upgrade_old_crack", "label": "升级老旧破解片（按入库分界线）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "ltx_cleanup_old", "label": "新版入库后自动清理老版（先立后破）"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_cutoff_date", "label": "老破解入库时间分界线", "placeholder": "2026-11-03", "hint": "早于该日期入库的老破解片才升级 LTX，留空则不限日期", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_batch_limit", "label": "单次最多推送部数", "type": "number", "hint": "防止一次性推送过多触发 115 离线限流", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_exclude_prefixes", "label": "排除番号前缀（逗号分隔）", "placeholder": "REBD,OAE,OFJE,IDBD", "hint": "写真/合集等无需洗版的番号前缀", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [{"component": "VTextField", "props": {"model": "ltx_already_keywords", "label": "已是 LTX 新版免升级词", "placeholder": "LTX,LTX破解", "hint": "文件名命中这些词直接跳过", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 7}, "content": [{"component": "VTextField", "props": {"model": "ltx_old_crack_keywords", "label": "老破解识别关键词（逗号分隔）", "placeholder": "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK", "hint": "带这些词的归为老破解（受入库时间分界控制）；都不带的归为有码未破解", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VTextField", "props": {"model": "ltx_emby_url", "label": "Emby 地址（可选，用于精确读入库时间）", "placeholder": "http://192.168.1.100:8096", "hint": "留空则自动读取 NFO <dateadded> 或 STRM 修改时间", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VTextField", "props": {"model": "ltx_emby_api_key", "label": "Emby API Key（可选）", "type": "password"}}]},
+                                        ],
+                                    },
+                                ],
+                            },
                         ],
                     },
                 ],
@@ -721,9 +937,28 @@ class CloudAdultStrm(_PluginBase):
             "inspect_only_on_issue": True,
             "inspect_cron": "30 2 * * *",
             "inspect_ignore_keywords": "behind the scenes,-cd2,-cd3",
+            "ltx_enabled": False,
+            "ltx_dry_run": True,
+            "ltx_cron": "30 3 * * *",
+            "avdb_url": "",
+            "avdb_user": "",
+            "avdb_pass": "",
+            "avdb_token": "",
+            "avdb_downloader": "clouddrive",
+            "ltx_upgrade_censored": True,
+            "ltx_upgrade_old_crack": True,
+            "ltx_cleanup_old": True,
+            "ltx_cutoff_date": "",
+            "ltx_already_keywords": DEFAULT_LTX_ALREADY_KEYWORDS,
+            "ltx_old_crack_keywords": DEFAULT_OLD_CRACK_KEYWORDS,
+            "ltx_exclude_prefixes": DEFAULT_LTX_EXCLUDE_PREFIXES,
+            "ltx_batch_limit": 5,
+            "ltx_emby_url": "",
+            "ltx_emby_api_key": "",
             "run_organize_now": False,
             "run_rebuild_index_now": False,
             "run_inspect_now": False,
+            "run_ltx_now": False,
         }
 
     def get_page(self) -> List[dict]:
@@ -960,6 +1195,84 @@ class CloudAdultStrm(_PluginBase):
                                         {"component": "tbody", "content": o_rows},
                                     ],
                                 } if o_rows else {"component": "div", "text": "最近整理无变更条目"},
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        # 4. LTX upgrade queue table (v2.0)
+        last_ltx = self.get_data("last_ltx_summary") or {}
+        ltx_rows_data = self._ltx_store.recent(25) if self._ltx_store else []
+        ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
+        ltx_status_map = {
+            "CANDIDATE": ("待推送升级", "info"),
+            "SUBMITTED": ("已推AVdb·待入库", "primary"),
+            "COMPLETED": ("已完成洗版", "success"),
+            "REVIEW": ("需人工复核", "warning"),
+            "FAILED": ("推送失败", "error"),
+            "SKIPPED": ("已跳过", "default"),
+        }
+        if last_ltx or ltx_rows_data:
+            l_rows = []
+            for rec in ltx_rows_data:
+                st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
+                reason_cn = "有码未破解" if rec.get("reason") == "censored" else "老破解版"
+                l_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": rec.get("code", "")},
+                            {
+                                "component": "td",
+                                "content": [
+                                    {
+                                        "component": "VChip",
+                                        "props": {"size": "small", "color": st_color, "variant": "tonal"},
+                                        "text": st_label,
+                                    }
+                                ],
+                            },
+                            {"component": "td", "text": reason_cn},
+                            {"component": "td", "text": rec.get("detail", "")},
+                        ],
+                    }
+                )
+            ltx_summary_text = (
+                f"LTX 破解洗版：{last_ltx.get('time', '-')}（{'演练' if last_ltx.get('dry_run', True) else '正式'}）"
+                f" | 待推 {ltx_counts.get('CANDIDATE', 0)} / 已推待入库 {ltx_counts.get('SUBMITTED', 0)}"
+                f" / 已完成 {ltx_counts.get('COMPLETED', 0)} / 复核 {ltx_counts.get('REVIEW', 0)}"
+            )
+            sections.append(
+                {
+                    "component": "VRow",
+                    "content": [
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12},
+                            "content": [
+                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": ltx_summary_text},
+                                {
+                                    "component": "VTable",
+                                    "props": {"hover": True, "density": "compact"},
+                                    "content": [
+                                        {
+                                            "component": "thead",
+                                            "content": [
+                                                {
+                                                    "component": "tr",
+                                                    "content": [
+                                                        {"component": "th", "text": "番号"},
+                                                        {"component": "th", "text": "洗版状态"},
+                                                        {"component": "th", "text": "老片类型"},
+                                                        {"component": "th", "text": "说明"},
+                                                    ],
+                                                }
+                                            ],
+                                        },
+                                        {"component": "tbody", "content": l_rows},
+                                    ],
+                                } if l_rows else {"component": "div", "text": "暂无 LTX 洗版队列记录"},
                             ],
                         }
                     ],
