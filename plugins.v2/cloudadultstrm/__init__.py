@@ -37,7 +37,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.2"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -350,24 +350,25 @@ class CloudAdultStrm(_PluginBase):
                         "component": "VTabs",
                         "props": {"model": "_tabs", "color": "primary", "grow": True},
                         "content": [
-                            {"component": "VTab", "props": {"value": "base"}, "text": "连接与目录"},
-                            {"component": "VTab", "props": {"value": "organize"}, "text": "云端整理入箱"},
-                            {"component": "VTab", "props": {"value": "delete"}, "text": "Emby删片清115"},
-                            {"component": "VTab", "props": {"value": "inspect"}, "text": "媒体库健康巡检"},
+                            {"component": "VTab", "props": {"value": "base", "class": "text-none"}, "text": "连接与目录"},
+                            {"component": "VTab", "props": {"value": "organize", "class": "text-none"}, "text": "云端整理入箱"},
+                            {"component": "VTab", "props": {"value": "delete", "class": "text-none"}, "text": "Emby 删片清 115"},
+                            {"component": "VTab", "props": {"value": "inspect", "class": "text-none"}, "text": "媒体库健康巡检"},
                         ],
                     },
-                    {"component": "VDivider", "props": {"class": "mb-4"}},
+                    {"component": "VDivider", "props": {"class": "mb-2"}},
                     {
                         "component": "VWindow",
-                        "props": {"model": "_tabs"},
+                        "props": {"model": "_tabs", "style": "overflow: visible;"},
                         "content": [
                             # ── Tab 1: 连接与目录 ──
                             {
                                 "component": "VWindowItem",
-                                "props": {"value": "base"},
+                                "props": {"value": "base", "class": "pt-4 px-1"},
                                 "content": [
                                     {
                                         "component": "VRow",
+                                        "props": {"class": "mt-0"},
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VTextField", "props": {"model": "webdav_url", "label": "CD2 WebDAV 地址", "placeholder": "http://192.168.1.100:19798/dav", "hint": "CloudDrive2 的 WebDAV 地址，用于免 FUSE 云端改名与删片", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "webdav_user", "label": "WebDAV 账号"}}]},
@@ -557,10 +558,11 @@ class CloudAdultStrm(_PluginBase):
                             # ── Tab 2: 云端整理入箱 ──
                             {
                                 "component": "VWindowItem",
-                                "props": {"value": "organize"},
+                                "props": {"value": "organize", "class": "pt-4 px-1"},
                                 "content": [
                                     {
                                         "component": "VRow",
+                                        "props": {"class": "mt-0"},
                                         "content": [
                                             {
                                                 "component": "VCol",
@@ -600,10 +602,11 @@ class CloudAdultStrm(_PluginBase):
                             # ── Tab 3: Emby删片清115 ──
                             {
                                 "component": "VWindowItem",
-                                "props": {"value": "delete"},
+                                "props": {"value": "delete", "class": "pt-4 px-1"},
                                 "content": [
                                     {
                                         "component": "VRow",
+                                        "props": {"class": "mt-0"},
                                         "content": [
                                             {
                                                 "component": "VCol",
@@ -643,10 +646,11 @@ class CloudAdultStrm(_PluginBase):
                             # ── Tab 4: 媒体库健康巡检 ──
                             {
                                 "component": "VWindowItem",
-                                "props": {"value": "inspect"},
+                                "props": {"value": "inspect", "class": "pt-4 px-1"},
                                 "content": [
                                     {
                                         "component": "VRow",
+                                        "props": {"class": "mt-0"},
                                         "content": [
                                             {
                                                 "component": "VCol",
