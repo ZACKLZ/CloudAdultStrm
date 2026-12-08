@@ -32,6 +32,7 @@ from .sanitizer import parse_code
 from .webdav import WebDAVClient
 
 
+DEFAULT_LTX_SEARCH_KEYWORDS = "LTX"
 DEFAULT_LTX_ALREADY_KEYWORDS = "LTX,LTX破解"
 DEFAULT_OLD_CRACK_KEYWORDS = "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK"
 DEFAULT_LTX_EXCLUDE_PREFIXES = "REBD,OAE,OFJE,IDBD"
@@ -290,6 +291,7 @@ class LtxUpgrader:
         upgrade_old_crack: bool = True,
         cleanup_old_after_upgrade: bool = True,
         cutoff_date: str = "",
+        ltx_search_keywords: str = DEFAULT_LTX_SEARCH_KEYWORDS,
         already_ltx_keywords: str = DEFAULT_LTX_ALREADY_KEYWORDS,
         old_crack_keywords: str = DEFAULT_OLD_CRACK_KEYWORDS,
         exclude_prefixes: str = DEFAULT_LTX_EXCLUDE_PREFIXES,
@@ -309,6 +311,7 @@ class LtxUpgrader:
         self.cleanup_old_after_upgrade = cleanup_old_after_upgrade
         self.cutoff_date = (cutoff_date or "").strip()
         self.cutoff_epoch = parse_cutoff_epoch(self.cutoff_date)
+        self.ltx_search_kw = parse_csv_tokens(ltx_search_keywords or DEFAULT_LTX_SEARCH_KEYWORDS) or ["LTX"]
         self.already_ltx_kw = parse_csv_tokens(already_ltx_keywords or DEFAULT_LTX_ALREADY_KEYWORDS)
         self.old_crack_kw = parse_csv_tokens(old_crack_keywords or DEFAULT_OLD_CRACK_KEYWORDS)
         self.exclude_prefixes = {p.upper() for p in parse_csv_tokens(exclude_prefixes)}
@@ -370,13 +373,31 @@ class LtxUpgrader:
             code = row["code"]
             strms = by_code.get(code) or []
             old_lib = Path(row["old_library_path"])
-            # Find a newly landed LTX .strm distinct from old_lib, with valid NFO
+            try:
+                old_ino = old_lib.stat().st_ino if old_lib.is_file() else None
+            except OSError:
+                old_ino = None
+            sub_epoch = parse_cutoff_epoch(row.get("submitted_at") or "") or 0
+            # Primary: newly landed LTX-tagged .strm with valid NFO
             new_ltx_strms = [
                 p for p in strms
                 if str(p) != str(old_lib)
                 and classify_movie_version(p.name, self.already_ltx_kw, self.old_crack_kw) == "ltx"
                 and is_valid_nfo(p)
             ]
+            # Fallback: if scraper didn't keep -LTX in filename, accept distinct path+inode landed after submit_at
+            if not new_ltx_strms and sub_epoch > 0:
+                for p in strms:
+                    if str(p) == str(old_lib) or not is_valid_nfo(p):
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    if old_ino is not None and st.st_ino == old_ino:
+                        continue
+                    if st.st_mtime >= sub_epoch:
+                        new_ltx_strms.append(p)
             if not new_ltx_strms:
                 continue
 
@@ -474,11 +495,17 @@ class LtxUpgrader:
             self._log("[LTX] 未配置 AVdb 连接信息，跳过 LTX 洗版扫描")
             return report
 
-        # Refresh index first so old_inbox_path / old_cloud_path snapshots are accurate
-        ltx_articles = self.avdb.list_ltx_articles()
-        downloaded_history = self.avdb.list_ltx_downloaded_numbers()
+        # Fetch LTX articles & download history across ALL AVdb sites by keyword (ltx + sehuatang + x1080x...)
+        try:
+            ltx_articles = self.avdb.list_ltx_articles(ltx_keywords=self.ltx_search_kw)
+        except TypeError:
+            ltx_articles = self.avdb.list_ltx_articles()
+        try:
+            downloaded_history = self.avdb.list_ltx_downloaded_numbers(ltx_keywords=self.ltx_search_kw)
+        except TypeError:
+            downloaded_history = self.avdb.list_ltx_downloaded_numbers()
         self._log(
-            f"[LTX] AVdb 索引加载完成：LTX 资源 {len(ltx_articles)} 个番号，历史已下载 {len(downloaded_history)} 个番号"
+            f"[LTX] AVdb 全站 LTX 索引加载完成（关键词 {self.ltx_search_kw}）：可升级源 {len(ltx_articles)} 个番号，历史已下载 {len(downloaded_history)} 个番号"
         )
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

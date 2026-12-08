@@ -501,6 +501,43 @@ class TestCloudAdultStrm(unittest.TestCase):
             self.assertEqual(store.get("JUR-200")["status"], "COMPLETED")
             self.assertEqual(store.get("IPX-100")["status"], "SUBMITTED")
 
+    def test_v201_auto_ltx_tagging_and_all_site_priority(self):
+        from cloudadultstrm.avdb_client import AVdbClient
+        # 1) Multi-number splitting & CN-sub LTX priority
+        self.assertEqual(AVdbClient._split_numbers("HUNTC-701,HUNTC-00701"), ["HUNTC-701", "HUNTC-00701"])
+        a_ltx = {"tid": 200, "website": "ltx", "section": "LTX破解", "title": "ABC-123 LTX"}
+        a_sht_sub = {"tid": 100, "website": "sehuatang", "section": "中文字幕", "title": "ABC-123 [LTX模型破解] 中文字幕"}
+        a_x1080 = {"tid": 300, "website": "x1080x", "section": "亚洲无码", "title": "ABC-123 [LTX]"}
+        ordered = sorted([a_x1080, a_ltx, a_sht_sub], key=AVdbClient._article_priority, reverse=True)
+        self.assertEqual(ordered[0]["website"], "sehuatang")
+        self.assertEqual(ordered[1]["website"], "ltx")
+
+        # 2) Organizer auto-tags -LTX from parent folder name OR AVdb/queue ltx_codes, without falsely tagging normal -U
+        dav = FakeDAV(
+            {
+                "/115open/云下载/adult/JP": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/[LTX模型破解]JUR-897-UC": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/[LTX模型破解]JUR-897-UC/JUR-897-UC.mp4": {"is_dir": False, "size": 4_000_000_000},
+                "/115open/云下载/adult/JP/JUR-583-U.mp4": {"is_dir": False, "size": 4_000_000_000},
+                "/115open/云下载/adult/JP/SSIS-999-U.mp4": {"is_dir": False, "size": 4_000_000_000},
+                "/115open/media/adult/inbox/JP": {"is_dir": True, "size": 0},
+            }
+        )
+        rule = ZoneRule(
+            "/115open/云下载/adult/JP",
+            "/115open/media/adult/inbox/JP",
+            "/tmp/in",
+            "/tmp/lib",
+            "/115media/JP",
+            "JP",
+        )
+        org = CloudOrganizer(dav, ltx_codes={"JUR-583"}, ltx_keywords=["LTX"])
+        stats = org.run_zone(rule, dry_run=False)
+        self.assertEqual(stats.moved, 3)
+        self.assertIn("/115open/media/adult/inbox/JP/JUR-897-LTX-UC.mp4", dav.tree)
+        self.assertIn("/115open/media/adult/inbox/JP/JUR-583-LTX-U.mp4", dav.tree)
+        self.assertIn("/115open/media/adult/inbox/JP/SSIS-999-U.mp4", dav.tree)
+
 
 if __name__ == "__main__":
     unittest.main()

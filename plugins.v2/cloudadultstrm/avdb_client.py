@@ -128,42 +128,103 @@ class AVdbClient:
             return resp["data"], len(resp["data"])
         return [], 0
 
-    def list_ltx_articles(self, max_pages: int = 200, page_size: int = 100) -> Dict[str, List[dict]]:
-        """Fetch active LTX articles indexed by uppercase code."""
-        by_code: Dict[str, List[dict]] = {}
+    @staticmethod
+    def _split_numbers(raw_number: str) -> List[str]:
+        """Split comma/whitespace separated numbers like 'HUNTC-701,HUNTC-00701'."""
+        codes: List[str] = []
+        for part in re.split(r"[,，;/\s]+", str(raw_number or "")):
+            c = part.strip().upper()
+            if c and c not in codes:
+                codes.append(c)
+        return codes
+
+    @staticmethod
+    def _article_priority(item: dict) -> Tuple[int, int]:
+        """Higher priority = preferred LTX source (CN-sub LTX > dedicated ltx site > others)."""
+        website = str(item.get("website") or "").lower()
+        section = str(item.get("section") or "")
+        title = str(item.get("title") or "")
+        has_sub = ("字幕" in section) or ("中字" in title) or ("字幕" in title) or ("-C" in title.upper())
+        if has_sub:
+            rank = 3
+        elif website == "ltx":
+            rank = 2
+        else:
+            rank = 1
+        return (rank, int(item.get("tid") or 0))
+
+    def _collect_articles(
+        self,
+        query: dict,
+        by_code: Dict[str, List[dict]],
+        seen_tids: Set[Tuple[str, int]],
+        ltx_keywords: Optional[List[str]] = None,
+        max_pages: int = 200,
+        page_size: int = 100,
+    ) -> None:
+        kw_upper = [k.strip().upper() for k in (ltx_keywords or []) if k.strip()]
         for page in range(1, max_pages + 1):
-            resp = self._request_json(
-                "POST",
-                "/api/v1/articles/search",
-                body={
-                    "page": page,
-                    "page_size": page_size,
-                    "website": "ltx",
-                },
-            )
+            body = {"page": page, "page_size": page_size, **query}
+            resp = self._request_json("POST", "/api/v1/articles/search", body=body)
             items, total = self._extract_items(resp)
             if not items:
                 break
             for item in items:
                 if item.get("rejected"):
                     continue
-                code = str(item.get("number") or "").strip().upper()
                 tid = item.get("tid") or item.get("id")
-                if not code or tid is None:
+                if tid is None:
                     continue
+                tid_int = int(tid)
+                website = str(item.get("website") or "")
+                section = str(item.get("section") or "")
+                title = str(item.get("title") or "")
+                if kw_upper and website.lower() != "ltx":
+                    hay = f"{title} {section}".upper()
+                    if not any(k in hay for k in kw_upper):
+                        continue
                 magnet = str(item.get("magnet") or "")
-                by_code.setdefault(code, []).append(
-                    {
-                        "tid": int(tid),
-                        "number": code,
-                        "title": str(item.get("title") or ""),
-                        "magnet": magnet,
-                        "size_bytes": parse_ed2k_size(magnet),
-                        "publish_date": str(item.get("publish_date") or item.get("created_at") or ""),
-                    }
-                )
+                entry = {
+                    "tid": tid_int,
+                    "website": website,
+                    "section": section,
+                    "title": title,
+                    "magnet": magnet,
+                    "size_bytes": parse_ed2k_size(magnet),
+                    "publish_date": str(item.get("publish_date") or item.get("created_at") or ""),
+                }
+                for code in self._split_numbers(item.get("number") or ""):
+                    if (code, tid_int) in seen_tids:
+                        continue
+                    seen_tids.add((code, tid_int))
+                    by_code.setdefault(code, []).append({"number": code, **entry})
             if page * page_size >= total or len(items) < page_size:
                 break
+
+    def list_ltx_articles(
+        self,
+        ltx_keywords: Optional[List[str]] = None,
+        max_pages: int = 200,
+        page_size: int = 100,
+    ) -> Dict[str, List[dict]]:
+        """Fetch active LTX articles across ALL AVdb sites (website='ltx' + keyword match e.g. sehuatang/x1080x)."""
+        keywords = [k.strip() for k in (ltx_keywords or ["LTX"]) if k.strip()] or ["LTX"]
+        by_code: Dict[str, List[dict]] = {}
+        seen_tids: Set[Tuple[str, int]] = set()
+        # 1) Dedicated ltx site
+        self._collect_articles({"website": "ltx"}, by_code, seen_tids, max_pages=max_pages, page_size=page_size)
+        # 2) All sites matching LTX keywords in title/section (covers sehuatang 中文字幕/亚洲无码, x1080x, etc.)
+        for kw in keywords:
+            self._collect_articles(
+                {"keyword": kw},
+                by_code,
+                seen_tids,
+                ltx_keywords=keywords,
+                max_pages=max_pages,
+                page_size=page_size,
+            )
+        for code, arts in by_code.items():
+            arts.sort(key=self._article_priority, reverse=True)
         return by_code
 
     def search_ltx_by_number(self, number: str) -> List[dict]:
@@ -203,30 +264,44 @@ class AVdbClient:
             )
         return results
 
-    def list_ltx_downloaded_numbers(self, max_pages: int = 100, page_size: int = 100) -> Set[str]:
-        """Fetch uppercase codes already accepted/submitted/succeeded in AVdb LTX download_log."""
+    def list_ltx_downloaded_numbers(
+        self,
+        ltx_keywords: Optional[List[str]] = None,
+        max_pages: int = 100,
+        page_size: int = 100,
+    ) -> Set[str]:
+        """Fetch uppercase codes already downloaded as LTX across ALL sites (website='ltx' + title keyword match)."""
+        keywords = [k.strip() for k in (ltx_keywords or ["LTX"]) if k.strip()] or ["LTX"]
+        kw_upper = [k.upper() for k in keywords]
         done: Set[str] = set()
         accepted_statuses = {"submitted", "accepted", "success", "completed", "done"}
-        for page in range(1, max_pages + 1):
-            resp = self._request_json(
-                "POST",
-                "/api/v1/download-log/search",
-                body={
-                    "page": page,
-                    "page_size": page_size,
-                    "website": "ltx",
-                },
-            )
-            items, total = self._extract_items(resp)
-            if not items:
-                break
-            for item in items:
-                status = str(item.get("status") or "").strip().lower()
-                code = str(item.get("number") or "").strip().upper()
-                if code and (not status or status in accepted_statuses):
-                    done.add(code)
-            if page * page_size >= total or len(items) < page_size:
-                break
+
+        queries: List[dict] = [{"website": "ltx"}] + [{"keyword": kw} for kw in keywords]
+        for q in queries:
+            for page in range(1, max_pages + 1):
+                resp = self._request_json(
+                    "POST",
+                    "/api/v1/download-log/search",
+                    body={"page": page, "page_size": page_size, **q},
+                )
+                items, total = self._extract_items(resp)
+                if not items:
+                    break
+                for item in items:
+                    status = str(item.get("status") or "").strip().lower()
+                    if status and status not in accepted_statuses:
+                        continue
+                    website = str(item.get("website") or "").lower()
+                    title = str(item.get("title") or "")
+                    section = str(item.get("section") or "")
+                    if website != "ltx":
+                        hay = f"{title} {section}".upper()
+                        if not any(k in hay for k in kw_upper):
+                            continue
+                    for code in self._split_numbers(item.get("number") or ""):
+                        done.add(code)
+                if page * page_size >= total or len(items) < page_size:
+                    break
         return done
 
     def submit_download(self, tid: int, downloader: str, save_path: str) -> dict:

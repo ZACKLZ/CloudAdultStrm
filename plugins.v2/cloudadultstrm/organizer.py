@@ -31,13 +31,26 @@ class CloudOrganizer:
         small_ad_mb: int = 40,
         extra_keep_tokens: Optional[Iterable[str]] = None,
         extra_junk_keywords: Optional[Iterable[str]] = None,
+        ltx_codes: Optional[Iterable[str]] = None,
+        ltx_keywords: Optional[Iterable[str]] = None,
         logger_fn: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.dav = dav
         self.small_ad_mb = small_ad_mb
         self.extra_keep_tokens = list(extra_keep_tokens or [])
         self.extra_junk_keywords = list(extra_junk_keywords or [])
+        self.ltx_codes = {str(c).strip().upper() for c in (ltx_codes or []) if str(c).strip()}
+        self.ltx_keywords = [str(k).strip().upper() for k in (ltx_keywords or ["LTX"]) if str(k).strip()] or ["LTX"]
         self._log = logger_fn or (lambda msg: None)
+
+    def _should_force_ltx(self, code: str, name: str, parents: List[str], region: str) -> bool:
+        """Detect LTX provenance via parent folder/filename keywords, upgrade queue, or AVdb LTX log."""
+        if region not in ("JP", "GENERIC"):
+            return False
+        if code.upper() in self.ltx_codes:
+            return True
+        hay = " ".join([name] + list(parents)).upper()
+        return any(kw in hay for kw in self.ltx_keywords)
 
     def _walk(self, path: str, depth: int = 0):
         if depth > MAX_DEPTH:
@@ -133,7 +146,8 @@ class CloudOrganizer:
 
         target_name: Optional[str] = None
         if parsed:
-            target_name = clean_code_filename(name, parsed, self.extra_keep_tokens)
+            force_ltx = self._should_force_ltx(parsed, name, parents, rule.region)
+            target_name = clean_code_filename(name, parsed, self.extra_keep_tokens, force_ltx=force_ltx)
         elif rule.region == "EN":
             target_name = clean_en_filename(name)
             if not target_name:

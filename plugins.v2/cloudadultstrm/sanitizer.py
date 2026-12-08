@@ -20,7 +20,7 @@ SKIP_NAMES: Set[str] = {".keep", ".embyignore", "desktop.ini", ".DS_Store"}
 SIDECAR_DIR_NAMES: Set[str] = {"extrafanart", ".actors", "extrafanarts"}
 
 DEFAULT_KEEP_TOKENS: Set[str] = {
-    "LTX", "UC", "US", "URC", "UCR", "UNCENSORED", "UNCEN", "LEAK",
+    "LTX", "U", "UC", "US", "URC", "UCR", "UNCENSORED", "UNCEN", "LEAK",
     "HACK", "CRACK", "DECRYPT", "破解", "无码破解",
     "C", "CH", "CHS", "CHT", "SUB", "中字", "字幕", "中文字幕",
     "4K", "8K",
@@ -131,6 +131,7 @@ def clean_code_filename(
     filename: str,
     code: str,
     keep_tokens: Optional[Iterable[str]] = None,
+    force_ltx: bool = False,
 ) -> str:
     tokens_set = set(DEFAULT_KEEP_TOKENS) | {t.strip() for t in (keep_tokens or []) if t.strip()}
     tokens_upper = {t.upper() for t in tokens_set}
@@ -154,6 +155,8 @@ def clean_code_filename(
         if token and token not in seen:
             seen.add(token)
             kept.append(token)
+    if force_ltx and not any("LTX" in t.upper() for t in kept):
+        kept.insert(0, "LTX")
     return "-".join([code] + kept) + ext
 
 

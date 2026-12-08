@@ -9,6 +9,7 @@ Combines:
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,9 +29,11 @@ from .inspector import HealthInspector
 from .ltx_upgrader import (
     DEFAULT_LTX_ALREADY_KEYWORDS,
     DEFAULT_LTX_EXCLUDE_PREFIXES,
+    DEFAULT_LTX_SEARCH_KEYWORDS,
     DEFAULT_OLD_CRACK_KEYWORDS,
     LtxUpgrader,
     LtxUpgradeStore,
+    parse_csv_tokens,
 )
 from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
 from .organizer import CloudOrganizer
@@ -46,7 +49,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "2.0.0"
+    plugin_version = "2.0.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -97,6 +100,7 @@ class CloudAdultStrm(_PluginBase):
     _ltx_upgrade_old_crack: bool = True
     _ltx_cleanup_old: bool = True
     _ltx_cutoff_date: str = ""
+    _ltx_search_keywords: str = DEFAULT_LTX_SEARCH_KEYWORDS
     _ltx_already_keywords: str = DEFAULT_LTX_ALREADY_KEYWORDS
     _ltx_old_crack_keywords: str = DEFAULT_OLD_CRACK_KEYWORDS
     _ltx_exclude_prefixes: str = DEFAULT_LTX_EXCLUDE_PREFIXES
@@ -110,6 +114,8 @@ class CloudAdultStrm(_PluginBase):
     _deleter: Optional[SafeCloudDeleter] = None
     _organize_lock = threading.Lock()
     _ltx_lock = threading.Lock()
+    _avdb_ltx_cache_ts: float = 0.0
+    _avdb_ltx_cache_codes: set = set()
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         config = config or {}
@@ -156,6 +162,7 @@ class CloudAdultStrm(_PluginBase):
         self._ltx_upgrade_old_crack = bool(config.get("ltx_upgrade_old_crack", True))
         self._ltx_cleanup_old = bool(config.get("ltx_cleanup_old", True))
         self._ltx_cutoff_date = (config.get("ltx_cutoff_date") or "").strip()
+        self._ltx_search_keywords = config.get("ltx_search_keywords") or DEFAULT_LTX_SEARCH_KEYWORDS
         self._ltx_already_keywords = config.get("ltx_already_keywords") or DEFAULT_LTX_ALREADY_KEYWORDS
         self._ltx_old_crack_keywords = config.get("ltx_old_crack_keywords") or DEFAULT_OLD_CRACK_KEYWORDS
         self._ltx_exclude_prefixes = config.get("ltx_exclude_prefixes") or DEFAULT_LTX_EXCLUDE_PREFIXES
@@ -252,6 +259,27 @@ class CloudAdultStrm(_PluginBase):
         logger.info(f"[CloudAdultStrm] Inode index rebuilt: {summary}")
         return summary
 
+    def _collect_ltx_tag_codes(self) -> set:
+        """Collect codes known to be LTX downloads (from local upgrade queue + cached AVdb all-site LTX log)."""
+        codes = set()
+        if self._ltx_store:
+            for row in self._ltx_store.list_by_status("SUBMITTED"):
+                if row.get("code"):
+                    codes.add(str(row["code"]).upper())
+        now = time.time()
+        if self._avdb_url and (self._avdb_pass or self._avdb_token):
+            if now - self._avdb_ltx_cache_ts > 300:
+                avdb = self._build_avdb()
+                if avdb:
+                    try:
+                        kws = parse_csv_tokens(self._ltx_search_keywords) or ["LTX"]
+                        self._avdb_ltx_cache_codes = avdb.list_ltx_downloaded_numbers(ltx_keywords=kws)
+                        self._avdb_ltx_cache_ts = now
+                    except Exception as exc:
+                        logger.warning(f"[CloudAdultStrm] 同步 AVdb LTX 下载记录失败（不影响正常整理）：{exc}")
+            codes |= set(self._avdb_ltx_cache_codes)
+        return codes
+
     def run_organize_task(self) -> Optional[dict]:
         if not self._enabled or not self._rules:
             return None
@@ -265,11 +293,15 @@ class CloudAdultStrm(_PluginBase):
         try:
             keep_toks = [x.strip() for x in self._extra_keep_tokens.replace("，", ",").split(",") if x.strip()]
             junk_kws = [x.strip() for x in self._extra_junk_keywords.replace("，", ",").split(",") if x.strip()]
+            ltx_kws = parse_csv_tokens(self._ltx_search_keywords) or ["LTX"]
+            ltx_codes = self._collect_ltx_tag_codes()
             org = CloudOrganizer(
                 dav=dav,
                 small_ad_mb=self._small_ad_mb,
                 extra_keep_tokens=keep_toks,
                 extra_junk_keywords=junk_kws,
+                ltx_codes=ltx_codes,
+                ltx_keywords=ltx_kws,
                 logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
             )
             stats = OrganizeStats()
@@ -427,6 +459,7 @@ class CloudAdultStrm(_PluginBase):
                 upgrade_old_crack=self._ltx_upgrade_old_crack,
                 cleanup_old_after_upgrade=self._ltx_cleanup_old,
                 cutoff_date=self._ltx_cutoff_date,
+                ltx_search_keywords=self._ltx_search_keywords,
                 already_ltx_keywords=self._ltx_already_keywords,
                 old_crack_keywords=self._ltx_old_crack_keywords,
                 exclude_prefixes=self._ltx_exclude_prefixes,
@@ -889,8 +922,9 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [{"component": "VTextField", "props": {"model": "ltx_already_keywords", "label": "已是 LTX 新版免升级词", "placeholder": "LTX,LTX破解", "hint": "文件名命中这些词直接跳过", "persistent-hint": True}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 7}, "content": [{"component": "VTextField", "props": {"model": "ltx_old_crack_keywords", "label": "老破解识别关键词（逗号分隔）", "placeholder": "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK", "hint": "带这些词的归为老破解（受入库时间分界控制）；都不带的归为有码未破解", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "ltx_search_keywords", "label": "AVdb LTX 资源识别关键词", "placeholder": "LTX", "hint": "全站按标题关键词识别 LTX（覆盖 LTX 栏目、色花堂、x1080x），入箱时自动补 -LTX", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "ltx_already_keywords", "label": "已是 LTX 新版免升级词", "placeholder": "LTX,LTX破解", "hint": "成品库文件名命中则跳过", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 5}, "content": [{"component": "VTextField", "props": {"model": "ltx_old_crack_keywords", "label": "老破解识别关键词（逗号分隔）", "placeholder": "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK", "hint": "带这些词的归为老破解（受入库时间分界控制）；都不带的归为有码未破解", "persistent-hint": True}}]},
                                         ],
                                     },
                                     {
@@ -949,6 +983,7 @@ class CloudAdultStrm(_PluginBase):
             "ltx_upgrade_old_crack": True,
             "ltx_cleanup_old": True,
             "ltx_cutoff_date": "",
+            "ltx_search_keywords": DEFAULT_LTX_SEARCH_KEYWORDS,
             "ltx_already_keywords": DEFAULT_LTX_ALREADY_KEYWORDS,
             "ltx_old_crack_keywords": DEFAULT_OLD_CRACK_KEYWORDS,
             "ltx_exclude_prefixes": DEFAULT_LTX_EXCLUDE_PREFIXES,
