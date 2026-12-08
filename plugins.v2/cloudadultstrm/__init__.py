@@ -38,7 +38,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "1.1.3"
+    plugin_version = "1.1.4"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -794,18 +794,57 @@ class CloudAdultStrm(_PluginBase):
             )
 
         # 2. Delete sync audit table
+        delete_status_map = {
+            "DELETE_OK": ("已清115+入箱", "success"),
+            "DELETE_INBOX_ONLY": ("仅清本地入箱", "info"),
+            "DRY_DELETE": ("演练命中", "primary"),
+            "SKIP_STILL_EXISTS": ("跳过(文件仍在)", "default"),
+            "SKIP_WASH_SIBLING": ("跳过(洗版避让)", "warning"),
+            "SKIP_WASH_RECYCLE": ("跳过(洗版回收)", "warning"),
+            "SKIP_NO_INDEX": ("跳过(非入箱硬链)", "default"),
+            "SKIP_INBOX_GONE": ("跳过(入箱已无)", "default"),
+            "SKIP_STILL_LINKED": ("跳过(仍有硬链)", "warning"),
+            "SKIP_PATH_OUTSIDE": ("拦截(路径越界)", "error"),
+            "CIRCUIT_BREAKER": ("批量熔断", "error"),
+            "ERR_NO_WEBDAV": ("未配WebDAV", "error"),
+            "ERROR": ("执行异常", "error"),
+        }
+        legacy_detail_map = {
+            "Deleted 115 source file & local inbox .strm": "已同步删除 115 云端源文件与本地入箱 STRM",
+            "115 file already missing; cleaned local inbox .strm": "115 云端源文件已不存在，已顺手清理本地入箱 STRM",
+            "Dry-run mode: would delete cloud file & inbox .strm": "演练模式：已精准匹配 115 源文件与本地入箱 STRM（未执行真实删除）",
+            "Library .strm still exists after cooldown": "冷却结束后成品库 STRM 仍存在，已跳过",
+            "Recent NGi wash detected": "检测到近期洗版回收记录，已自动避让",
+            "Not a hardlinked inbox item (likely legacy library)": "未命中入箱硬链索引（可能为老库直存片源），已跳过",
+            "Inbox .strm already absent": "本地入箱 STRM 已不存在",
+            "Resolved cloud path outside cloud_inbox": "解析出的 115 路径不在入箱目录范围内，已安全拦截",
+            "WebDAV client not configured": "未配置 CD2 WebDAV 连接信息",
+        }
         if del_audit:
             d_rows = []
             for rec in del_audit[:25]:
+                raw_st = rec.get("status", "")
+                st_label, st_color = delete_status_map.get(raw_st, (raw_st, "default"))
+                raw_detail = rec.get("detail", "")
+                cn_detail = legacy_detail_map.get(raw_detail, raw_detail)
                 d_rows.append(
                     {
                         "component": "tr",
                         "content": [
                             {"component": "td", "text": rec.get("time", "")},
-                            {"component": "td", "text": rec.get("status", "")},
-                            {"component": "td", "text": rec.get("zone", "")},
+                            {
+                                "component": "td",
+                                "content": [
+                                    {
+                                        "component": "VChip",
+                                        "props": {"size": "small", "color": st_color, "variant": "tonal"},
+                                        "text": st_label,
+                                    }
+                                ],
+                            },
+                            {"component": "td", "text": rec.get("zone", "").split(":", 1)[-1]},
                             {"component": "td", "text": rec.get("cloud_path") or rec.get("library_path", "")},
-                            {"component": "td", "text": rec.get("detail", "")},
+                            {"component": "td", "text": cn_detail},
                         ],
                     }
                 )
@@ -817,7 +856,7 @@ class CloudAdultStrm(_PluginBase):
                             "component": "VCol",
                             "props": {"cols": 12},
                             "content": [
-                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": "删片联动审计记录"},
+                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": "Emby 删片清 115 审计记录"},
                                 {
                                     "component": "VTable",
                                     "props": {"hover": True, "density": "compact"},
@@ -847,16 +886,38 @@ class CloudAdultStrm(_PluginBase):
             )
 
         # 3. Organize audit table
+        org_action_map = {
+            "MOVED": ("已搬运入箱", "success"),
+            "DRY_MOVE": ("演练拟搬运", "primary"),
+            "DEL_JUNK": ("已清广告杂项", "info"),
+            "DRY_DEL_JUNK": ("演练拟清杂", "info"),
+            "QUARANTINE": ("异常名已隔离", "warning"),
+            "DRY_QUARANTINE": ("演练拟隔离", "warning"),
+            "UNPARSED": ("未识别跳过", "default"),
+            "EXISTS": ("目标已存在", "default"),
+            "ERROR": ("执行报错", "error"),
+        }
         if last_org or org_audit:
             o_rows = []
             for rec in org_audit[:25]:
+                raw_act = rec.get("action", "")
+                act_label, act_color = org_action_map.get(raw_act, (raw_act, "default"))
                 o_rows.append(
                     {
                         "component": "tr",
                         "content": [
                             {"component": "td", "text": rec.get("time", "")},
-                            {"component": "td", "text": rec.get("action", "")},
-                            {"component": "td", "text": rec.get("zone", "")},
+                            {
+                                "component": "td",
+                                "content": [
+                                    {
+                                        "component": "VChip",
+                                        "props": {"size": "small", "color": act_color, "variant": "tonal"},
+                                        "text": act_label,
+                                    }
+                                ],
+                            },
+                            {"component": "td", "text": rec.get("zone", "").split(":", 1)[-1]},
                             {"component": "td", "text": rec.get("dest") or rec.get("src", "")},
                             {"component": "td", "text": rec.get("detail", "")},
                         ],

@@ -148,7 +148,7 @@ class SafeCloudDeleter:
         if not self._check_circuit_breaker():
             with self._lock:
                 self._in_flight.discard(local_lib_path)
-            rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f">{self.breaker_max_events} deletes in {self.breaker_window_seconds}s")
+            rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f"{self.breaker_window_seconds} 秒内删片超过 {self.breaker_max_events} 部，已自动熔断暂停")
             self._log(f"[Deleter] CIRCUIT_BREAKER tripped on {local_lib_path}")
             self._audit(rec)
             self._notify(
@@ -195,7 +195,7 @@ class SafeCloudDeleter:
             lib_p = Path(local_lib_path)
             # Guard 1: confirm library file is actually gone
             if lib_p.exists():
-                rec = self._make_record("SKIP_STILL_EXISTS", rule.name, local_lib_path, detail="Library .strm still exists after cooldown")
+                rec = self._make_record("SKIP_STILL_EXISTS", rule.name, local_lib_path, detail="冷却结束后成品库 STRM 仍存在，已跳过")
                 self._log(f"[Deleter] SKIP_STILL_EXISTS {local_lib_path}")
                 self._audit(rec)
                 return rec
@@ -204,14 +204,14 @@ class SafeCloudDeleter:
             if lib_p.parent.is_dir():
                 sibling_strms = [p for p in lib_p.parent.glob("*.strm") if p.is_file()]
                 if sibling_strms:
-                    rec = self._make_record("SKIP_WASH_SIBLING", rule.name, local_lib_path, detail=f"Sibling .strm present: {sibling_strms[0].name}")
+                    rec = self._make_record("SKIP_WASH_SIBLING", rule.name, local_lib_path, detail=f"同目录存在其他 STRM（疑似洗版/重命名）：{sibling_strms[0].name}")
                     self._log(f"[Deleter] SKIP_WASH_SIBLING {local_lib_path}")
                     self._audit(rec)
                     return rec
 
             # Guard 2b: check recent .ngi-wash-recycle activity for this code
             if self._has_recent_wash_activity(rule, lib_p):
-                rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="Recent NGi wash detected")
+                rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="检测到近期洗版回收记录，已自动避让")
                 self._log(f"[Deleter] SKIP_WASH_RECYCLE {local_lib_path}")
                 self._audit(rec)
                 return rec
@@ -221,7 +221,7 @@ class SafeCloudDeleter:
             if not entry:
                 entry = self._fallback_find_unlinked_inbox(rule, lib_p)
             if not entry:
-                rec = self._make_record("SKIP_NO_INDEX", rule.name, local_lib_path, detail="Not a hardlinked inbox item (likely legacy library)")
+                rec = self._make_record("SKIP_NO_INDEX", rule.name, local_lib_path, detail="未命中入箱硬链索引（可能为老库直存片源），已跳过")
                 self._log(f"[Deleter] SKIP_NO_INDEX {local_lib_path}")
                 self._audit(rec)
                 return rec
@@ -229,14 +229,14 @@ class SafeCloudDeleter:
             inbox_p = Path(entry["inbox_path"])
             if not inbox_p.is_file():
                 self.index.remove_by_library_path(local_lib_path)
-                rec = self._make_record("SKIP_INBOX_GONE", rule.name, local_lib_path, inbox_path=str(inbox_p), detail="Inbox .strm already absent")
+                rec = self._make_record("SKIP_INBOX_GONE", rule.name, local_lib_path, inbox_path=str(inbox_p), detail="本地入箱 STRM 已不存在")
                 self._audit(rec)
                 return rec
 
             # Guard 3: Hardlink uniqueness check (st_nlink MUST be 1)
             nlink = inbox_p.stat().st_nlink
             if nlink != 1:
-                rec = self._make_record("SKIP_STILL_LINKED", rule.name, local_lib_path, inbox_path=str(inbox_p), detail=f"Inbox st_nlink={nlink} (>1, still linked elsewhere)")
+                rec = self._make_record("SKIP_STILL_LINKED", rule.name, local_lib_path, inbox_path=str(inbox_p), detail=f"本地入箱 STRM 仍存在其他硬链（硬链数={nlink}），安全跳过")
                 self._log(f"[Deleter] SKIP_STILL_LINKED {inbox_p} nlink={nlink}")
                 self._audit(rec)
                 return rec
@@ -251,13 +251,13 @@ class SafeCloudDeleter:
             # Guard 4: Strict containment inside rule.cloud_inbox
             cloud_inbox_prefix = "/" + rule.cloud_inbox.strip("/") + "/"
             if not cloud_path or not cloud_path.startswith(cloud_inbox_prefix):
-                rec = self._make_record("SKIP_PATH_OUTSIDE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=str(cloud_path or ""), detail="Resolved cloud path outside cloud_inbox")
+                rec = self._make_record("SKIP_PATH_OUTSIDE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=str(cloud_path or ""), detail="解析出的 115 路径不在入箱目录范围内，已安全拦截")
                 self._log(f"[Deleter] SKIP_PATH_OUTSIDE {cloud_path}")
                 self._audit(rec)
                 return rec
 
             if self.dry_run:
-                rec = self._make_record("DRY_DELETE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="Dry-run mode: would delete cloud file & inbox .strm")
+                rec = self._make_record("DRY_DELETE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="演练模式：已精准匹配 115 源文件与本地入箱 STRM（未执行真实删除）")
                 self._log(f"[Deleter] DRY_DELETE cloud={cloud_path} inbox={inbox_p}")
                 self._audit(rec)
                 self._notify(
@@ -267,7 +267,7 @@ class SafeCloudDeleter:
                 return rec
 
             if not self.dav:
-                rec = self._make_record("ERR_NO_WEBDAV", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="WebDAV client not configured")
+                rec = self._make_record("ERR_NO_WEBDAV", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="未配置 CD2 WebDAV 连接信息")
                 self._audit(rec)
                 return rec
 
@@ -280,7 +280,7 @@ class SafeCloudDeleter:
             self.index.remove_by_library_path(local_lib_path)
 
             status = "DELETE_OK" if cloud_deleted else "DELETE_INBOX_ONLY"
-            detail = "Deleted 115 source file & local inbox .strm" if cloud_deleted else "115 file already missing; cleaned local inbox .strm"
+            detail = "已同步删除 115 云端源文件与本地入箱 STRM" if cloud_deleted else "115 云端源文件已不存在，已顺手清理本地入箱 STRM"
             rec = self._make_record(status, rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail=detail)
             self._log(f"[Deleter] {status} cloud={cloud_path} inbox={inbox_p}")
             self._audit(rec)
