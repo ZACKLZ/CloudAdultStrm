@@ -1,0 +1,912 @@
+"""CloudAdultStrm — Universal MoviePilot v3 plugin for 115 Adult STRM pipelines.
+
+Combines:
+1. Cloud staging sanitization & flat inbox move (WebDAV, zero FUSE, never deletes dirs)
+2. Emby/Jellyfin library.deleted -> safe 115 source & inbox STRM deletion (4 safety guards)
+3. 3-way local inbox <-> library hardlink <-> NFO/artwork health auditor
+4. Visual MP v3 configuration & audit dashboard
+"""
+from __future__ import annotations
+
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from apscheduler.triggers.cron import CronTrigger
+
+from app import schemas
+from app.plugins import _PluginBase
+from app.schemas.types import EventType, MessageType
+from app.sdk.events import Event, eventmanager
+from app.sdk.logging import logger
+
+from .deleter import SafeCloudDeleter
+from .inode_index import InodeIndex
+from .inspector import HealthInspector
+from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
+from .organizer import CloudOrganizer
+from .webdav import WebDAVClient
+
+MAX_AUDIT_ITEMS = 80
+
+
+class CloudAdultStrm(_PluginBase):
+    """115 成人 STRM 自动化管家（云端入箱清洗 + Emby 删片联动清 115 + 健康巡检）。"""
+
+    plugin_name = "115成人STRM管家"
+    plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检。"
+    plugin_icon = "clouddrive.png"
+    plugin_version = "1.1.1"
+    plugin_author = "ZACKLZ"
+    author_url = "https://github.com/ZACKLZ"
+    plugin_config_prefix = "cloudadultstrm_"
+    plugin_order = 25
+    auth_level = 1
+
+    # Runtime state
+    _enabled: bool = False
+    _notify: bool = True
+    _webdav_url: str = ""
+    _webdav_user: str = ""
+    _webdav_pass: str = ""
+    _zone_rules_raw: str = ""
+    _rules: List[ZoneRule] = []
+
+    # Module 1: Cloud Organizer
+    _organize_enabled: bool = False
+    _organize_dry_run: bool = True
+    _organize_cron: str = "*/5 * * * *"
+    _small_ad_mb: int = 40
+    _extra_keep_tokens: str = ""
+    _extra_junk_keywords: str = ""
+
+    # Module 2: Emby/Jellyfin Delete Sync
+    _delete_enabled: bool = False
+    _delete_dry_run: bool = True
+    _delete_cooldown: int = 15
+    _wash_guard_seconds: int = 300
+    _breaker_window: int = 60
+    _breaker_max: int = 5
+
+    # Module 3: Health Inspector
+    _inspect_enabled: bool = False
+    _inspect_cron: str = "30 2 * * *"
+    _inspect_ignore_keywords: str = "behind the scenes,-cd2,-cd3"
+    _inspect_only_on_issue: bool = True
+
+    # Helpers
+    _index: Optional[InodeIndex] = None
+    _deleter: Optional[SafeCloudDeleter] = None
+    _organize_lock = threading.Lock()
+
+    def init_plugin(self, config: Optional[dict] = None) -> None:
+        config = config or {}
+        self._enabled = bool(config.get("enabled", False))
+        self._notify = bool(config.get("notify", True))
+        self._webdav_url = (config.get("webdav_url") or "").strip()
+        self._webdav_user = (config.get("webdav_user") or "").strip()
+        self._webdav_pass = config.get("webdav_pass") or ""
+        self._zone_rules_raw = config.get("zone_rules") or ""
+        self._rules = build_zone_rules_from_config(config)
+
+        # Module 1
+        self._organize_enabled = bool(config.get("organize_enabled", False))
+        self._organize_dry_run = bool(config.get("organize_dry_run", True))
+        self._organize_cron = (config.get("organize_cron") or "*/5 * * * *").strip()
+        self._small_ad_mb = int(config.get("small_ad_mb") or 40)
+        self._extra_keep_tokens = config.get("extra_keep_tokens") or ""
+        self._extra_junk_keywords = config.get("extra_junk_keywords") or ""
+
+        # Module 2
+        self._delete_enabled = bool(config.get("delete_enabled", False))
+        self._delete_dry_run = bool(config.get("delete_dry_run", True))
+        self._delete_cooldown = int(config.get("delete_cooldown") or 15)
+        self._wash_guard_seconds = int(config.get("wash_guard_seconds") or 300)
+        self._breaker_window = int(config.get("breaker_window") or 60)
+        self._breaker_max = int(config.get("breaker_max") or 5)
+
+        # Module 3
+        self._inspect_enabled = bool(config.get("inspect_enabled", False))
+        self._inspect_cron = (config.get("inspect_cron") or "30 2 * * *").strip()
+        self._inspect_ignore_keywords = config.get("inspect_ignore_keywords") or "behind the scenes,-cd2,-cd3"
+        self._inspect_only_on_issue = bool(config.get("inspect_only_on_issue", True))
+
+        # Initialize universal InodeIndex
+        data_dir = Path(self.get_data_path())
+        self._index = InodeIndex(data_dir / "inode_index.db")
+
+        dav = self._build_dav()
+        self._deleter = SafeCloudDeleter(
+            rules=self._rules,
+            index=self._index,
+            dav=dav,
+            dry_run=self._delete_dry_run,
+            cooldown_seconds=self._delete_cooldown,
+            wash_guard_seconds=self._wash_guard_seconds,
+            breaker_window_seconds=self._breaker_window,
+            breaker_max_events=self._breaker_max,
+            logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
+            audit_fn=self._append_delete_audit,
+            notify_fn=self._send_notify,
+        )
+
+        # Handle one-click immediate actions (reset flags after triggering)
+        run_org_now = bool(config.get("run_organize_now", False))
+        run_idx_now = bool(config.get("run_rebuild_index_now", False))
+        run_ins_now = bool(config.get("run_inspect_now", False))
+        if run_org_now or run_idx_now or run_ins_now:
+            config["run_organize_now"] = False
+            config["run_rebuild_index_now"] = False
+            config["run_inspect_now"] = False
+            self.update_config(config)
+            if run_idx_now:
+                threading.Thread(target=self.rebuild_inode_index, daemon=True).start()
+            if run_org_now:
+                threading.Thread(target=self.run_organize_task, daemon=True).start()
+            if run_ins_now:
+                threading.Thread(target=self.run_inspect_task, daemon=True).start()
+
+    def _build_dav(self) -> Optional[WebDAVClient]:
+        if not self._webdav_url:
+            return None
+        return WebDAVClient(
+            base_url=self._webdav_url,
+            username=self._webdav_user,
+            password=self._webdav_pass,
+        )
+
+    def _send_notify(self, title: str, text: str) -> None:
+        if not self._notify:
+            return
+        try:
+            self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+        except Exception as exc:
+            logger.warning(f"[CloudAdultStrm] Notification failed: {exc}")
+
+    def _append_organize_audit(self, events: List[dict]) -> None:
+        if not events:
+            return
+        cur = self.get_data("organize_audit") or []
+        merged = (events + cur)[:MAX_AUDIT_ITEMS]
+        self.save_data("organize_audit", merged)
+
+    def _append_delete_audit(self, record: dict) -> None:
+        cur = self.get_data("delete_audit") or []
+        merged = ([record] + cur)[:MAX_AUDIT_ITEMS]
+        self.save_data("delete_audit", merged)
+
+    # ------------------------------------------------------------------
+    # Scheduled / On-Demand Tasks
+    # ------------------------------------------------------------------
+    def rebuild_inode_index(self) -> dict:
+        if not self._index or not self._rules:
+            return {}
+        summary = self._index.rebuild(self._rules)
+        logger.info(f"[CloudAdultStrm] Inode index rebuilt: {summary}")
+        return summary
+
+    def run_organize_task(self) -> Optional[dict]:
+        if not self._enabled or not self._rules:
+            return None
+        dav = self._build_dav()
+        if not dav:
+            logger.warning("[CloudAdultStrm] Organize skipped: WebDAV URL not configured")
+            return None
+        if not self._organize_lock.acquire(blocking=False):
+            logger.info("[CloudAdultStrm] Organize already running, skipping overlapping trigger")
+            return None
+        try:
+            keep_toks = [x.strip() for x in self._extra_keep_tokens.replace("，", ",").split(",") if x.strip()]
+            junk_kws = [x.strip() for x in self._extra_junk_keywords.replace("，", ",").split(",") if x.strip()]
+            org = CloudOrganizer(
+                dav=dav,
+                small_ad_mb=self._small_ad_mb,
+                extra_keep_tokens=keep_toks,
+                extra_junk_keywords=junk_kws,
+                logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
+            )
+            stats = OrganizeStats()
+            for rule in self._rules:
+                org.run_zone(rule, dry_run=self._organize_dry_run, stats=stats)
+
+            summary = stats.to_dict()
+            logger.info(f"[CloudAdultStrm] Organize done (dry={self._organize_dry_run}): {summary}")
+            self._append_organize_audit(list(reversed(stats.events)))
+            self.save_data(
+                "last_organize_summary",
+                {
+                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "dry_run": self._organize_dry_run,
+                    **summary,
+                },
+            )
+
+            # Notify only when meaningful activity / quarantine / error happened
+            if stats.moved or stats.quarantined or stats.errors:
+                mode_tag = "【演练】" if self._organize_dry_run else ""
+                lines = [
+                    f"搬运入箱：{stats.moved} | 清垃圾：{stats.deleted} | 撞名跳过：{stats.exists}",
+                    f"隔离待处理：{stats.quarantined} | 未识别：{stats.unparsed} | 报错：{stats.errors}",
+                ]
+                q_items = [e["src"] for e in stats.events if e["action"] in ("QUARANTINE", "UNPARSED")][:5]
+                if q_items:
+                    lines.append("待人工确认：\n" + "\n".join(f"- {p}" for p in q_items))
+                self._send_notify(f"115成人STRM管家 · 云端整理{mode_tag}", "\n".join(lines))
+            return summary
+        finally:
+            self._organize_lock.release()
+
+    def run_inspect_task(self) -> Optional[dict]:
+        if not self._enabled or not self._rules or not self._index:
+            return None
+        ignore_kws = [x.strip() for x in self._inspect_ignore_keywords.replace("，", ",").split(",") if x.strip()]
+        inspector = HealthInspector(index=self._index, ignore_keywords=ignore_kws)
+        report = inspector.inspect(self._rules, refresh_index=True)
+        self.save_data("last_health_report", report)
+        logger.info(
+            f"[CloudAdultStrm] Health check done: issues={report['total_issues']}, indexed={report['indexed_links']}"
+        )
+
+        if report["total_issues"] > 0 or not self._inspect_only_on_issue:
+            lines = [f"时间：{report['checked_at']} | 硬链索引：{report['indexed_links']} 条"]
+            for z in report["zones"]:
+                lines.append(
+                    f"- [{z['zone']}] 入箱 {z['inbox_total']}（未硬链 {z['inbox_unlinked']}）"
+                    f" | 成品 {z['lib_total']}（缺NFO {z['missing_nfo']} / 坏XML {z['bad_xml']} / 缺图 {z['missing_poster']}）"
+                )
+            title = (
+                f"115成人STRM管家 · 健康巡检异常 ({report['total_issues']} 项)"
+                if report["total_issues"] > 0
+                else "115成人STRM管家 · 健康巡检正常"
+            )
+            self._send_notify(title, "\n".join(lines))
+        return report
+
+    # ------------------------------------------------------------------
+    # Emby / Jellyfin Webhook Listener (Module 2)
+    # ------------------------------------------------------------------
+    @eventmanager.register(EventType.WebhookMessage)
+    def on_webhook_message(self, event: Event) -> None:
+        if not self._enabled or not self._delete_enabled or not self._deleter:
+            return
+        event_data: schemas.WebhookEventInfo = event.event_data
+        event_type = str(getattr(event_data, "event", "") or "")
+        if event_type not in ("library.deleted", "ItemDeleted"):
+            return
+        media_path = (getattr(event_data, "item_path", "") or "").replace("\\", "/")
+        item_name = getattr(event_data, "item_name", "") or ""
+        if not media_path:
+            return
+        self._deleter.handle_delete_event(media_path, item_name=item_name, async_run=True)
+
+    # ------------------------------------------------------------------
+    # MoviePilot Plugin Base Interface
+    # ------------------------------------------------------------------
+    def get_state(self) -> bool:
+        return self._enabled
+
+    @staticmethod
+    def get_command() -> List[Dict[str, Any]]:
+        return []
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        return []
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        services: List[Dict[str, Any]] = []
+        if not self._enabled:
+            return services
+        if self._organize_enabled and self._organize_cron:
+            services.append(
+                {
+                    "id": "CloudAdultStrm_organize",
+                    "name": "115成人STRM · 云端入箱整理",
+                    "trigger": CronTrigger.from_crontab(self._organize_cron),
+                    "func": self.run_organize_task,
+                    "kwargs": {},
+                }
+            )
+        if self._inspect_enabled and self._inspect_cron:
+            services.append(
+                {
+                    "id": "CloudAdultStrm_inspect",
+                    "name": "115成人STRM · 健康巡检与索引刷新",
+                    "trigger": CronTrigger.from_crontab(self._inspect_cron),
+                    "func": self.run_inspect_task,
+                    "kwargs": {},
+                }
+            )
+        return services
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        zone_presets = ["JP", "EN", "CN", "KR", "VR"]
+        advanced_placeholder = (
+            "# 仅在各分区不在同一根目录下时使用，普通用户留空即可\n"
+            "# 格式：云端下载目录|云端入箱目录|本地入箱目录|本地成品库目录|Emby目录前缀|区域(JP/EN/CN/GENERIC)"
+        )
+        active_zones_text = (
+            f"当前已生效 {len(self._rules)} 个分区："
+            + "、".join(r.name.split(":", 1)[-1] for r in self._rules)
+            if self._rules
+            else "请填写下方 5 个根目录并选择需要管理的分区（如 JP、EN、CN），保存后自动生成各分区映射。"
+        )
+        return [
+            {
+                "component": "VForm",
+                "content": [
+                    # 顶部全局开关栏
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]},
+                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "发送消息通知"}}]},
+                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_organize_now", "label": "保存后立即整理一次"}}]},
+                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_inspect_now", "label": "保存后立即巡检/建索引"}}]},
+                        ],
+                    },
+                    # 通俗功能分页签
+                    {
+                        "component": "VTabs",
+                        "props": {"model": "_tabs", "color": "primary", "grow": True},
+                        "content": [
+                            {"component": "VTab", "props": {"value": "base"}, "text": "连接与目录"},
+                            {"component": "VTab", "props": {"value": "organize"}, "text": "云端整理入箱"},
+                            {"component": "VTab", "props": {"value": "delete"}, "text": "Emby删片清115"},
+                            {"component": "VTab", "props": {"value": "inspect"}, "text": "媒体库健康巡检"},
+                        ],
+                    },
+                    {"component": "VDivider", "props": {"class": "mb-4"}},
+                    {
+                        "component": "VWindow",
+                        "props": {"model": "_tabs"},
+                        "content": [
+                            # ── Tab 1: 连接与目录 ──
+                            {
+                                "component": "VWindowItem",
+                                "props": {"value": "base"},
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VTextField", "props": {"model": "webdav_url", "label": "CD2 WebDAV 地址", "placeholder": "http://192.168.1.100:19798/dav", "hint": "CloudDrive2 的 WebDAV 地址，用于免 FUSE 云端改名与删片", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "webdav_user", "label": "WebDAV 账号"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "webdav_pass", "label": "WebDAV 密码", "type": "password"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-2"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VCombobox",
+                                                        "props": {
+                                                            "model": "zones",
+                                                            "label": "管理的分区子目录（下拉勾选，或直接输入名称按回车新增）",
+                                                            "items": zone_presets,
+                                                            "multiple": True,
+                                                            "chips": True,
+                                                            "closable-chips": True,
+                                                            "clearable": True,
+                                                            "placeholder": "预设：JP / EN / CN / KR / VR；也可直接输入自定义子目录名按回车添加",
+                                                            "hint": "JP/EN/CN 自动启用对应清洗规则，其余自定义目录（如 FC2、VR、动漫）自动走通用安全清洗；保存后自动拼到下方 5 个根目录末尾",
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "cloud_staging_root",
+                                                            "label": "① 115 云端下载暂存目录",
+                                                            "placeholder": "/115open/云下载/adult",
+                                                            "hint": "AVdb / 115 刚下完、带广告杂文件的待整理根目录",
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "cloud_inbox_root",
+                                                            "label": "② 115 云端干净入箱目录",
+                                                            "placeholder": "/115open/media/adult/inbox",
+                                                            "hint": "洗完广告改好名后，供 OneStrm 生成 STRM 的云端根目录",
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "local_inbox_root",
+                                                            "label": "③ 本地入箱 STRM 目录（MP视角）",
+                                                            "placeholder": "/strm/adult/inbox",
+                                                            "hint": "OneStrm 输出的本地入箱 STRM 根目录",
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "local_library_root",
+                                                            "label": "④ 本地成品媒体库目录（MP视角）",
+                                                            "placeholder": "/strm/adult",
+                                                            "hint": "NGi / 刮削器硬链输出后的最终成品库根目录",
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextField",
+                                                        "props": {
+                                                            "model": "media_server_root",
+                                                            "label": "⑤ Emby / Jellyfin 媒体库目录（可选）",
+                                                            "placeholder": "/115media/adult",
+                                                            "hint": "Emby 容器里看到的成品库根目录；与 MP 路径一致则留空",
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12, "md": 6},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "success" if self._rules else "info",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": active_zones_text,
+                                                        },
+                                                    }
+                                                ],
+                                            },
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-2"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VExpansionPanels",
+                                                        "props": {"variant": "accordion"},
+                                                        "content": [
+                                                            {
+                                                                "component": "VExpansionPanel",
+                                                                "content": [
+                                                                    {"component": "VExpansionPanelTitle", "text": "高级：额外自定义异构路径映射（普通用户无需展开）"},
+                                                                    {
+                                                                        "component": "VExpansionPanelText",
+                                                                        "content": [
+                                                                            {
+                                                                                "component": "VTextarea",
+                                                                                "props": {
+                                                                                    "model": "zone_rules",
+                                                                                    "label": "自定义映射规则（每行一条，支持 # 注释）",
+                                                                                    "rows": 3,
+                                                                                    "placeholder": advanced_placeholder,
+                                                                                },
+                                                                            }
+                                                                        ],
+                                                                    },
+                                                                ],
+                                                            }
+                                                        ],
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                ],
+                            },
+                            # ── Tab 2: 云端整理入箱 ──
+                            {
+                                "component": "VWindowItem",
+                                "props": {"value": "organize"},
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "info",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "自动扫描 115 云端下载目录：提纯番号/片名、清理广告杂文件，通过 WebDAV 云端秒移进干净入箱目录（全程不挂 FUSE、不读视频流、绝不删云端文件夹）。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_enabled", "label": "开启定时云端整理"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_dry_run", "label": "演练模式（只出报告，不真搬删）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "整理执行周期", "placeholder": "*/5 * * * *"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "small_ad_mb", "label": "日区小广告过滤阈值 (MB)", "type": "number", "hint": "JP 区带广告关键词且小于此体积的视频视为广告清理", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "extra_keep_tokens", "label": "额外保留的文件名标签", "placeholder": "如：60FPS,VR（逗号分隔）", "hint": "改名提纯时除 UC/LTX/4K 外额外保留的标签", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "extra_junk_keywords", "label": "额外屏蔽的广告关键词", "placeholder": "如：最新域名,博彩（逗号分隔）", "hint": "命中这些词的杂文件会被判定为广告", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                ],
+                            },
+                            # ── Tab 3: Emby删片清115 ──
+                            {
+                                "component": "VWindowItem",
+                                "props": {"value": "delete"},
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "warning",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "在 Emby / Jellyfin 看完片直接点删除后，自动精准删除对应的 115 源文件与本地入箱 STRM。内置 4 重防误删护栏：路径白名单 + 冷却洗版避让 + 硬链数=1 校验 + 批量删除自动熔断。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "delete_enabled", "label": "开启 Emby 删片联动清 115"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "delete_dry_run", "label": "演练模式（只推送命中记录，不真删云端）"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "delete_cooldown", "label": "删前冷却等待 (秒)", "type": "number", "hint": "给刮削器洗版/重命名留出缓冲", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "wash_guard_seconds", "label": "洗版保护窗口 (秒)", "type": "number", "hint": "检测到近期洗版回收则自动跳过", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "breaker_window", "label": "批量熔断统计窗口 (秒)", "type": "number", "hint": "该时间内删除数超上限即熔断", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "breaker_max", "label": "单窗口最多允许删片 (部)", "type": "number", "hint": "防止误删整个资料库波及网盘", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                ],
+                            },
+                            # ── Tab 4: 媒体库健康巡检 ──
+                            {
+                                "component": "VWindowItem",
+                                "props": {"value": "inspect"},
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "info",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "定时只读核对「入箱 STRM ↔ 成品库硬链 ↔ NFO / 封面图」三端是否完整，同时刷新本地 Inode 硬链索引库（供 Emby 删片时毫秒反查 115 源文件）。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "inspect_enabled", "label": "开启定时健康巡检"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "inspect_only_on_issue", "label": "仅发现异常时发送通知"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "inspect_cron", "label": "巡检执行周期", "placeholder": "30 2 * * *"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VTextField", "props": {"model": "inspect_ignore_keywords", "label": "巡检忽略关键词（逗号分隔）", "placeholder": "behind the scenes,-cd2,-cd3", "hint": "花絮或分盘文件不计入缺 NFO 异常", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            }
+        ], {
+            "_tabs": "base",
+            "enabled": False,
+            "notify": True,
+            "webdav_url": "http://127.0.0.1:19798/dav",
+            "webdav_user": "",
+            "webdav_pass": "",
+            "zones": ["JP", "EN", "CN"],
+            "custom_zones": "",
+            "cloud_staging_root": "",
+            "cloud_inbox_root": "",
+            "local_inbox_root": "",
+            "local_library_root": "",
+            "media_server_root": "",
+            "zone_rules": "",
+            "organize_enabled": False,
+            "organize_dry_run": True,
+            "organize_cron": "*/5 * * * *",
+            "small_ad_mb": 40,
+            "extra_keep_tokens": "",
+            "extra_junk_keywords": "",
+            "delete_enabled": False,
+            "delete_dry_run": True,
+            "delete_cooldown": 15,
+            "wash_guard_seconds": 300,
+            "breaker_window": 60,
+            "breaker_max": 5,
+            "inspect_enabled": False,
+            "inspect_only_on_issue": True,
+            "inspect_cron": "30 2 * * *",
+            "inspect_ignore_keywords": "behind the scenes,-cd2,-cd3",
+            "run_organize_now": False,
+            "run_rebuild_index_now": False,
+            "run_inspect_now": False,
+        }
+
+    def get_page(self) -> List[dict]:
+        health = self.get_data("last_health_report") or {}
+        del_audit = self.get_data("delete_audit") or []
+        org_audit = self.get_data("organize_audit") or []
+        last_org = self.get_data("last_organize_summary") or {}
+
+        sections: List[dict] = []
+
+        # 1. Health summary table
+        zones = health.get("zones") or []
+        if zones:
+            rows = []
+            for z in zones:
+                rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": str(z.get("zone", ""))},
+                            {"component": "td", "text": f"{z.get('inbox_total', 0)} (未硬链 {z.get('inbox_unlinked', 0)})"},
+                            {"component": "td", "text": str(z.get("lib_total", 0))},
+                            {"component": "td", "text": f"缺NFO {z.get('missing_nfo', 0)} / 坏XML {z.get('bad_xml', 0)} / 缺图 {z.get('missing_poster', 0)}"},
+                        ],
+                    }
+                )
+            sections.append(
+                {
+                    "component": "VRow",
+                    "content": [
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12},
+                            "content": [
+                                {
+                                    "component": "VAlert",
+                                    "props": {
+                                        "type": "warning" if health.get("total_issues", 0) > 0 else "success",
+                                        "variant": "tonal",
+                                        "text": f"最新巡检：{health.get('checked_at', '-')} | 硬链索引：{health.get('indexed_links', 0)} 条 | 异常项：{health.get('total_issues', 0)}",
+                                    },
+                                },
+                                {
+                                    "component": "VTable",
+                                    "props": {"hover": True, "density": "compact"},
+                                    "content": [
+                                        {
+                                            "component": "thead",
+                                            "content": [
+                                                {
+                                                    "component": "tr",
+                                                    "content": [
+                                                        {"component": "th", "text": "分区"},
+                                                        {"component": "th", "text": "入箱 STRM"},
+                                                        {"component": "th", "text": "成品库 STRM"},
+                                                        {"component": "th", "text": "元数据状态"},
+                                                    ],
+                                                }
+                                            ],
+                                        },
+                                        {"component": "tbody", "content": rows},
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        # 2. Delete sync audit table
+        if del_audit:
+            d_rows = []
+            for rec in del_audit[:25]:
+                d_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": rec.get("time", "")},
+                            {"component": "td", "text": rec.get("status", "")},
+                            {"component": "td", "text": rec.get("zone", "")},
+                            {"component": "td", "text": rec.get("cloud_path") or rec.get("library_path", "")},
+                            {"component": "td", "text": rec.get("detail", "")},
+                        ],
+                    }
+                )
+            sections.append(
+                {
+                    "component": "VRow",
+                    "content": [
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12},
+                            "content": [
+                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": "删片联动审计记录"},
+                                {
+                                    "component": "VTable",
+                                    "props": {"hover": True, "density": "compact"},
+                                    "content": [
+                                        {
+                                            "component": "thead",
+                                            "content": [
+                                                {
+                                                    "component": "tr",
+                                                    "content": [
+                                                        {"component": "th", "text": "时间"},
+                                                        {"component": "th", "text": "状态"},
+                                                        {"component": "th", "text": "分区"},
+                                                        {"component": "th", "text": "目标路径"},
+                                                        {"component": "th", "text": "说明"},
+                                                    ],
+                                                }
+                                            ],
+                                        },
+                                        {"component": "tbody", "content": d_rows},
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        # 3. Organize audit table
+        if last_org or org_audit:
+            o_rows = []
+            for rec in org_audit[:25]:
+                o_rows.append(
+                    {
+                        "component": "tr",
+                        "content": [
+                            {"component": "td", "text": rec.get("time", "")},
+                            {"component": "td", "text": rec.get("action", "")},
+                            {"component": "td", "text": rec.get("zone", "")},
+                            {"component": "td", "text": rec.get("dest") or rec.get("src", "")},
+                            {"component": "td", "text": rec.get("detail", "")},
+                        ],
+                    }
+                )
+            summary_text = (
+                f"最近整理：{last_org.get('time', '-')}（{'演练' if last_org.get('dry_run') else '正式'}）"
+                f" | 搬运 {last_org.get('moved', 0)} / 清垃圾 {last_org.get('deleted', 0)} / 隔离 {last_org.get('quarantined', 0)} / 报错 {last_org.get('errors', 0)}"
+            )
+            sections.append(
+                {
+                    "component": "VRow",
+                    "content": [
+                        {
+                            "component": "VCol",
+                            "props": {"cols": 12},
+                            "content": [
+                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": summary_text},
+                                {
+                                    "component": "VTable",
+                                    "props": {"hover": True, "density": "compact"},
+                                    "content": [
+                                        {
+                                            "component": "thead",
+                                            "content": [
+                                                {
+                                                    "component": "tr",
+                                                    "content": [
+                                                        {"component": "th", "text": "时间"},
+                                                        {"component": "th", "text": "动作"},
+                                                        {"component": "th", "text": "分区"},
+                                                        {"component": "th", "text": "路径"},
+                                                        {"component": "th", "text": "说明"},
+                                                    ],
+                                                }
+                                            ],
+                                        },
+                                        {"component": "tbody", "content": o_rows},
+                                    ],
+                                } if o_rows else {"component": "div", "text": "最近整理无变更条目"},
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        if not sections:
+            return [
+                {
+                    "component": "div",
+                    "text": "暂无运行数据，请先配置分区规则并保存（可勾选「保存后立即巡检/建索引」初始化）。",
+                    "props": {"class": "text-center pa-4"},
+                }
+            ]
+        return sections
+
+    def stop_service(self) -> None:
+        pass
