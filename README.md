@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="icons/CloudAdultStrm.png" width="112" height="112" alt="CloudAdultStrm Icon" />
+</p>
+
 # CloudAdultStrm — 115 成人 STRM 自动化管家
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
