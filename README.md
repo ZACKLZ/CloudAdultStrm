@@ -109,6 +109,20 @@ flowchart LR
 
 ---
 
+## 配套生态项目
+
+本插件与以下优秀项目天然互补，组合后可形成完整的「**发现/订阅下载 → 云端洗名入箱 → STRM 生成 → 刮削硬链 → Emby 播放与看完即删**」全自动流水线：
+
+| 环节 | 推荐项目 | 项目地址 | 作用 |
+|---|---|---|---|
+| **插件宿主** | **MoviePilot** | https://github.com/jxxghp/MoviePilot | 提供 v3/v2 插件运行环境、定时调度、消息通知与 Emby Webhook 接收 |
+| **订阅与采集下载** | **AVdb** (`AVdb-Only`) | https://github.com/li-peifeng/AVdb-Only （[使用文档](https://docs.peifeng.li/docs/post-11/page-41)） | JavDB 订阅/演员追踪、色花堂等站点采集与自动推送 115 离线下载 |
+| **元数据刮削与洗版** | **NGi** (`MDC-NGi`) | https://github.com/li-peifeng/NGi | Rust + Next.js 高速刮削器，支持硬链接输出、NFO/封面生成与洗版升级 |
+| **网盘挂载 / WebDAV** | **CloudDrive2** | https://www.clouddrive2.com | 提供 115 WebDAV 协议接口（本插件仅调用 WebDAV，无需宿主机 FUSE 挂载） |
+| **STRM 生成** | **OneStrm** / **Symedia** | 按个人偏好选用 | 监听干净的 115 入箱目录并自动生成本地 `.strm` 文件 |
+
+---
+
 ## 本地测试
 
 ```bash
