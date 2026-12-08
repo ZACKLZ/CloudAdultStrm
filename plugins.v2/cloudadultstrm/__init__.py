@@ -26,6 +26,7 @@ from .inode_index import InodeIndex
 from .inspector import HealthInspector
 from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
 from .organizer import CloudOrganizer
+from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS
 from .webdav import WebDAVClient
 
 MAX_AUDIT_ITEMS = 80
@@ -37,7 +38,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "1.1.2"
+    plugin_version = "1.1.3"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -594,7 +595,7 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "small_ad_mb", "label": "日区小广告过滤阈值 (MB)", "type": "number", "hint": "JP 区带广告关键词且小于此体积的视频视为广告清理", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "extra_keep_tokens", "label": "额外保留的文件名标签", "placeholder": "如：60FPS,VR（逗号分隔）", "hint": "改名提纯时除 UC/LTX/4K 外额外保留的标签", "persistent-hint": True}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "extra_junk_keywords", "label": "额外屏蔽的广告关键词", "placeholder": "如：最新域名,博彩（逗号分隔）", "hint": "命中这些词的杂文件会被判定为广告", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "extra_junk_keywords", "label": "屏蔽的广告关键词（逗号分隔）", "placeholder": "已内置常见AVdb广告词，可自由增删", "hint": "仅清理杂文件及 <200MB 小广告视频，绝不误删大体积正片", "persistent-hint": True}}]},
                                         ],
                                     },
                                 ],
@@ -709,7 +710,7 @@ class CloudAdultStrm(_PluginBase):
             "organize_cron": "*/5 * * * *",
             "small_ad_mb": 40,
             "extra_keep_tokens": "",
-            "extra_junk_keywords": "",
+            "extra_junk_keywords": DEFAULT_EXTRA_JUNK_KEYWORDS,
             "delete_enabled": False,
             "delete_dry_run": True,
             "delete_cooldown": 15,

@@ -348,6 +348,16 @@ class TestCloudAdultStrm(unittest.TestCase):
             "/strm/adult/EN/Blacked/a.strm",
         )
 
+    def test_ad_presets_and_large_video_shield(self):
+        from cloudadultstrm.sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS
+        extras = [k.strip() for k in DEFAULT_EXTRA_JUNK_KEYWORDS.split(",") if k.strip()]
+        # Small ad clips MUST be flagged as junk
+        self.assertTrue(is_junk_file("台湾uu美少女直播 20年信誉保证服务全球.mp4", ".mp4", 15_000_000, None, "JP", 40, extras))
+        self.assertTrue(is_junk_file("澳门葡京裸聊宣传片.mp4", ".mp4", 25_000_000, None, "JP", 40, extras))
+        self.assertTrue(is_junk_file("最 新 位 址 獲 取.mht", ".mht", 12_000, None, "JP", 40, extras))
+        # Large full-length movie (>= 200MB) MUST NEVER be deleted even if title contains ad words
+        self.assertFalse(is_junk_file("SSIS-123 澳门美女直播间.mp4", ".mp4", 3_500_000_000, "SSIS-123", "JP", 40, extras))
+
 
 if __name__ == "__main__":
     unittest.main()

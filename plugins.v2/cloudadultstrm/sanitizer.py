@@ -11,8 +11,8 @@ VIDEO_EXT: Set[str] = {
 }
 
 JUNK_EXT: Set[str] = {
-    ".html", ".htm", ".h5", ".txt", ".url", ".torrent", ".nfo",
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".html", ".htm", ".h5", ".mht", ".chm", ".txt", ".url", ".lnk", ".pdf",
+    ".torrent", ".nfo", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
     ".exe", ".apk", ".zip", ".rar", ".7z", ".iso.tmp",
 }
 
@@ -46,6 +46,12 @@ EN_VALID_RE = re.compile(r"[A-Za-z]{2,}")
 BRACKET_RE = re.compile(r"^[\(\[【].*?[\)\]】]")
 TRAIL_BRACKET_RE = re.compile(r"[\(\[【][^()\[\]【】]*[\)\]】]$")
 DEFAULT_JUNK_PATTERN = r"直播|信誉|社.?[區区].?[最最]?新|情報|情报|广告|廣告|telegram|加微信|qq群"
+DEFAULT_EXTRA_JUNK_KEYWORDS = (
+    "裸聊,菠菜,博彩,棋牌,赌场,澳门,葡京,威尼斯人,太阳城,百家乐,体育投注,"
+    "防失联,防走丢,不迷路,最新地址,最新位址,永久域名,回家地址,发布页,"
+    "聚合全网,聚合全網,福利导航,免费看片,下载APP,同城约炮,宣传片,电报群"
+)
+VIDEO_AD_MAX_BYTES = 200 * 1024 * 1024  # Videos >= 200MB are never auto-deleted by ad keywords
 
 
 def strip_prefix(name: str) -> str:
@@ -198,17 +204,21 @@ def is_junk_file(
     small_ad_mb: int = 40,
     extra_junk_keywords: Optional[Iterable[str]] = None,
 ) -> bool:
+    ext_l = ext.lower()
+    if ext_l in JUNK_EXT:
+        return True
     pattern = DEFAULT_JUNK_PATTERN
     extras = [re.escape(k.strip()) for k in (extra_junk_keywords or []) if k.strip()]
     if extras:
         pattern = pattern + "|" + "|".join(extras)
     junk_re = re.compile(pattern, re.I)
     compact = re.sub(r"\s+", "", name)
-    if junk_re.search(name) or junk_re.search(compact):
-        return True
-    if ext.lower() in JUNK_EXT:
-        return True
     small_bytes = max(0, int(small_ad_mb)) * 1024 * 1024
-    if region not in ("EN", "CN") and ext.lower() in VIDEO_EXT and size < small_bytes and parsed_code is None:
+    if junk_re.search(name) or junk_re.search(compact):
+        # Safety shield: full-length videos (>= 200MB) are NEVER deleted by ad keywords
+        if ext_l in VIDEO_EXT and size >= max(small_bytes, VIDEO_AD_MAX_BYTES):
+            return False
+        return True
+    if region not in ("EN", "CN") and ext_l in VIDEO_EXT and size < small_bytes and parsed_code is None:
         return True
     return False
