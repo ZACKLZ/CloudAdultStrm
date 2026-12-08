@@ -280,7 +280,7 @@ class SafeCloudDeleter:
             self.index.remove_by_library_path(local_lib_path)
 
             status = "DELETE_OK" if cloud_deleted else "DELETE_INBOX_ONLY"
-            detail = "已同步删除 115 云端源文件与本地入箱 STRM" if cloud_deleted else "115 云端源文件已不存在，已顺手清理本地入箱 STRM"
+            detail = "已同步删除 115 云端源文件，并清理本地原 STRM 文件" if cloud_deleted else "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件"
             rec = self._make_record(status, rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail=detail)
             self._log(f"[Deleter] {status} cloud={cloud_path} inbox={inbox_p}")
             self._audit(rec)

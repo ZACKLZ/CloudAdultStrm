@@ -38,7 +38,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端入箱清洗、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检。"
     plugin_icon = "clouddrive.png"
-    plugin_version = "1.1.4"
+    plugin_version = "1.1.5"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -793,31 +793,33 @@ class CloudAdultStrm(_PluginBase):
                 }
             )
 
-        # 2. Delete sync audit table
+        # 2. Delete sync audit table (通俗中文标签)
         delete_status_map = {
-            "DELETE_OK": ("已清115+入箱", "success"),
-            "DELETE_INBOX_ONLY": ("仅清本地入箱", "info"),
-            "DRY_DELETE": ("演练命中", "primary"),
-            "SKIP_STILL_EXISTS": ("跳过(文件仍在)", "default"),
-            "SKIP_WASH_SIBLING": ("跳过(洗版避让)", "warning"),
-            "SKIP_WASH_RECYCLE": ("跳过(洗版回收)", "warning"),
-            "SKIP_NO_INDEX": ("跳过(非入箱硬链)", "default"),
-            "SKIP_INBOX_GONE": ("跳过(入箱已无)", "default"),
-            "SKIP_STILL_LINKED": ("跳过(仍有硬链)", "warning"),
-            "SKIP_PATH_OUTSIDE": ("拦截(路径越界)", "error"),
-            "CIRCUIT_BREAKER": ("批量熔断", "error"),
+            "DELETE_OK": ("已删115和本地STRM", "success"),
+            "DELETE_INBOX_ONLY": ("115无文件·已清残留STRM", "info"),
+            "DRY_DELETE": ("演练命中（未真删）", "primary"),
+            "SKIP_STILL_EXISTS": ("跳过·文件还在", "default"),
+            "SKIP_WASH_SIBLING": ("跳过·正在洗版", "warning"),
+            "SKIP_WASH_RECYCLE": ("跳过·刚洗过版", "warning"),
+            "SKIP_NO_INDEX": ("跳过·老库片源", "default"),
+            "SKIP_INBOX_GONE": ("跳过·本地已清空", "default"),
+            "SKIP_STILL_LINKED": ("跳过·仍有其他硬链", "warning"),
+            "SKIP_PATH_OUTSIDE": ("拦截·路径超出范围", "error"),
+            "CIRCUIT_BREAKER": ("已熔断·防批量误删", "error"),
             "ERR_NO_WEBDAV": ("未配WebDAV", "error"),
             "ERROR": ("执行异常", "error"),
         }
         legacy_detail_map = {
-            "Deleted 115 source file & local inbox .strm": "已同步删除 115 云端源文件与本地入箱 STRM",
-            "115 file already missing; cleaned local inbox .strm": "115 云端源文件已不存在，已顺手清理本地入箱 STRM",
-            "Dry-run mode: would delete cloud file & inbox .strm": "演练模式：已精准匹配 115 源文件与本地入箱 STRM（未执行真实删除）",
+            "Deleted 115 source file & local inbox .strm": "已同步删除 115 云端源文件，并清理本地原 STRM 文件",
+            "115 file already missing; cleaned local inbox .strm": "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件",
+            "已同步删除 115 云端源文件与本地入箱 STRM": "已同步删除 115 云端源文件，并清理本地原 STRM 文件",
+            "115 云端源文件已不存在，已顺手清理本地入箱 STRM": "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件",
+            "Dry-run mode: would delete cloud file & inbox .strm": "演练模式：已精准匹配 115 源文件与本地 STRM（未执行真实删除）",
             "Library .strm still exists after cooldown": "冷却结束后成品库 STRM 仍存在，已跳过",
             "Recent NGi wash detected": "检测到近期洗版回收记录，已自动避让",
-            "Not a hardlinked inbox item (likely legacy library)": "未命中入箱硬链索引（可能为老库直存片源），已跳过",
-            "Inbox .strm already absent": "本地入箱 STRM 已不存在",
-            "Resolved cloud path outside cloud_inbox": "解析出的 115 路径不在入箱目录范围内，已安全拦截",
+            "Not a hardlinked inbox item (likely legacy library)": "未命中入箱硬链索引（老库直存片源），安全跳过",
+            "Inbox .strm already absent": "本地原 STRM 文件已不存在",
+            "Resolved cloud path outside cloud_inbox": "解析出的 115 路径超出管理目录范围，已安全拦截",
             "WebDAV client not configured": "未配置 CD2 WebDAV 连接信息",
         }
         if del_audit:
