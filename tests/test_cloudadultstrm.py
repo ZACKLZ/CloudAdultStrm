@@ -149,6 +149,14 @@ class FakeDAV(WebDAVClient):
             self.tree[dest.rstrip("/")] = self.tree.pop(src.rstrip("/"))
         return True
 
+    def request(self, method: str, path: str, data=None, headers=None):
+        if method == "DELETE":
+            norm = path.rstrip("/")
+            self.deleted.append((norm, False))
+            self.tree.pop(norm, None)
+            return 204, b""
+        raise NotImplementedError(f"FakeDAV.request does not implement {method}")
+
     def delete_file(self, path: str, dry_run: bool = False) -> bool:
         info = self.stat(path)
         if info is None:
@@ -806,6 +814,54 @@ class TestPluginV211Features(unittest.TestCase):
         plugin.stop_service()
         _time.sleep(0.35)
         self.assertEqual(len(calls), 0)
+
+
+    def test_v212_safe_empty_dir_cleanup_and_guards(self):
+        dav = FakeDAV(
+            {
+                "/115open/云下载/adult/JP": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/IPX-776-UC": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/IPX-776-UC/nested": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/IPX-776-UC/nested/IPX-776-UC.mp4": {"is_dir": False, "size": 6_000_000_000},
+                "/115open/云下载/adult/JP/IPX-776-UC/广告.html": {"is_dir": False, "size": 200},
+                # Protected / non-empty folders MUST survive
+                "/115open/云下载/adult/JP/QUARANTINE": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/has_hidden": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/has_hidden/.keep": {"is_dir": False, "size": 0},
+                "/115open/media/adult/inbox/JP": {"is_dir": True, "size": 0},
+            }
+        )
+        rule = ZoneRule(
+            "/115open/云下载/adult/JP",
+            "/115open/media/adult/inbox/JP",
+            "/tmp/in",
+            "/tmp/lib",
+            "/115media/JP",
+            "JP",
+        )
+        org = CloudOrganizer(dav)
+        stats = org.run_zone(rule, dry_run=False)
+        self.assertEqual(stats.moved, 1)
+        self.assertEqual(stats.deleted, 1)
+        self.assertEqual(stats.cleaned_dirs, 2)  # nested + IPX-776-UC collapsed bottom-up
+        self.assertNotIn("/115open/云下载/adult/JP/IPX-776-UC/nested", dav.tree)
+        self.assertNotIn("/115open/云下载/adult/JP/IPX-776-UC", dav.tree)
+        # Staging root, QUARANTINE, and folder with hidden file MUST remain untouched
+        self.assertIn("/115open/云下载/adult/JP", dav.tree)
+        self.assertIn("/115open/云下载/adult/JP/QUARANTINE", dav.tree)
+        self.assertIn("/115open/云下载/adult/JP/has_hidden", dav.tree)
+        self.assertIn("/115open/media/adult/inbox/JP/IPX-776-UC.mp4", dav.tree)
+
+        # Direct WebDAV safety refusals: cannot delete root itself or outside root
+        with self.assertRaises(WebDAVError):
+            dav.delete_empty_dir("/115open/云下载/adult/JP", allowed_root="/115open/云下载/adult/JP")
+        with self.assertRaises(WebDAVError):
+            dav.delete_empty_dir("/115open/media/adult/inbox/JP", allowed_root="/115open/云下载/adult/JP")
+        # Non-empty dir returns False and stays intact
+        self.assertFalse(
+            dav.delete_empty_dir("/115open/云下载/adult/JP/has_hidden", allowed_root="/115open/云下载/adult/JP")
+        )
+        self.assertIn("/115open/云下载/adult/JP/has_hidden", dav.tree)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from .sanitizer import (
 from .webdav import WebDAVClient
 
 MAX_DEPTH = 8
+PROTECTED_DIR_NAMES = {"quarantine", "@eadir", "#recycle", "$recycle.bin"}
 
 
 class CloudOrganizer:
@@ -94,6 +95,56 @@ class CloudOrganizer:
             }
         )
 
+    def _collect_subdirs(self, path: str, depth: int = 0) -> List[tuple]:
+        """Collect subdirectories inside staging root as (depth, path) tuples."""
+        if depth >= MAX_DEPTH:
+            return []
+        try:
+            rows = self.dav.propfind(path, depth="1")
+        except Exception as exc:
+            self._log(f"[Organizer] LIST_FAIL {path}: {exc}")
+            return []
+        norm_root = path.rstrip("/")
+        dirs: List[tuple] = []
+        for row in rows:
+            if row["path"].rstrip("/") == norm_root:
+                continue
+            if not row.get("is_dir"):
+                continue
+            name = row["name"]
+            if (
+                name in SKIP_NAMES
+                or name.startswith(".")
+                or name.lower() in SIDECAR_DIR_NAMES
+                or name.lower() in PROTECTED_DIR_NAMES
+            ):
+                continue
+            dirs.append((depth + 1, row["path"].rstrip("/")))
+            dirs.extend(self._collect_subdirs(row["path"], depth + 1))
+        return dirs
+
+    def _cleanup_empty_dirs(self, rule: ZoneRule, dry_run: bool, stats: OrganizeStats) -> None:
+        """Bottom-up removal of verified-empty subdirectories inside rule.cloud_staging only."""
+        subdirs = self._collect_subdirs(rule.cloud_staging, depth=0)
+        # Deepest first so nested empty folders collapse cleanly bottom-up
+        subdirs.sort(key=lambda item: (-item[0], item[1]))
+        for _, dir_path in subdirs:
+            try:
+                removed = self.dav.delete_empty_dir(
+                    dir_path,
+                    allowed_root=rule.cloud_staging,
+                    dry_run=dry_run,
+                )
+                if removed:
+                    stats.cleaned_dirs += 1
+                    act = "DRY_DEL_EMPTY_DIR" if dry_run else "DEL_EMPTY_DIR"
+                    self._log(f"[Organizer] {act} {dir_path}")
+                    self._record_event(stats, act, rule.name, dir_path, detail="清理残留空文件夹")
+            except Exception as exc:
+                stats.errors += 1
+                self._log(f"[Organizer] ERR_EMPTY_DIR {dir_path}: {exc}")
+                self._record_event(stats, "ERROR", rule.name, dir_path, detail=str(exc))
+
     def run_zone(self, rule: ZoneRule, dry_run: bool = True, stats: Optional[OrganizeStats] = None) -> OrganizeStats:
         stats = stats or OrganizeStats()
         if not rule.cloud_staging or not rule.cloud_inbox:
@@ -109,6 +160,8 @@ class CloudOrganizer:
                 stats.errors += 1
                 self._log(f"[Organizer] ERR {row['path']}: {exc}")
                 self._record_event(stats, "ERROR", rule.name, row["path"], detail=str(exc))
+
+        self._cleanup_empty_dirs(rule, dry_run=dry_run, stats=stats)
         return stats
 
     def _process_file(self, rule: ZoneRule, row: dict, dry_run: bool, stats: OrganizeStats) -> None:

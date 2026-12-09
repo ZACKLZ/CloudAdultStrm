@@ -41,6 +41,7 @@ class ZoneRule:
 class OrganizeStats:
     moved: int = 0
     deleted: int = 0
+    cleaned_dirs: int = 0
     quarantined: int = 0
     unparsed: int = 0
     exists: int = 0
@@ -52,6 +53,7 @@ class OrganizeStats:
         return {
             "moved": self.moved,
             "deleted": self.deleted,
+            "cleaned_dirs": self.cleaned_dirs,
             "quarantined": self.quarantined,
             "unparsed": self.unparsed,
             "exists": self.exists,

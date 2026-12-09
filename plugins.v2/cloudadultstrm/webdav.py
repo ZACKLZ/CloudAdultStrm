@@ -197,3 +197,50 @@ class WebDAVClient:
         if self.sleep_sec:
             time.sleep(self.sleep_sec)
         return True
+
+    def delete_empty_dir(self, path: str, allowed_root: str, dry_run: bool = False) -> bool:
+        """Delete a verified-empty subdirectory strictly inside allowed_root.
+
+        Safety locks:
+        1. Must be a strict descendant of allowed_root (never deletes allowed_root itself or '/')
+        2. Live PROPFIND depth=1 must confirm it is a directory with 0 remaining children
+        """
+        norm_path = (path or "").rstrip("/")
+        norm_root = (allowed_root or "").rstrip("/")
+        if (
+            not norm_root
+            or norm_root == "/"
+            or not norm_path
+            or norm_path == norm_root
+            or not norm_path.startswith(norm_root + "/")
+            or ".." in PurePosixPath(norm_path).parts
+        ):
+            raise WebDAVError(
+                f"SAFETY REFUSAL: empty-dir DELETE outside allowed root: {path} (root={allowed_root})"
+            )
+
+        rows = self.propfind(norm_path, depth="1")
+        if not rows:
+            return False
+
+        self_row = None
+        children = []
+        for row in rows:
+            if row["path"].rstrip("/") == norm_path:
+                self_row = row
+            else:
+                children.append(row)
+
+        if self_row is None or not self_row.get("is_dir"):
+            raise WebDAVError(f"SAFETY REFUSAL: target is not a directory: {path}")
+        if children:
+            return False
+        if dry_run:
+            return True
+
+        status, _ = self.request("DELETE", norm_path)
+        if status not in (200, 202, 204):
+            raise WebDAVError(f"DELETE empty dir failed HTTP {status}: {norm_path}")
+        if self.sleep_sec:
+            time.sleep(self.sleep_sec)
+        return True

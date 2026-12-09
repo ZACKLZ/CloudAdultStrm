@@ -55,7 +55,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/CloudAdultStrm/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.1"
+    plugin_version = "2.1.2"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -438,8 +438,9 @@ class CloudAdultStrm(_PluginBase):
             # Notify only when meaningful activity / quarantine / error happened
             if stats.moved or stats.quarantined or stats.errors:
                 mode_tag = "【演练】" if self._organize_dry_run else ""
+                dir_part = f" | 清空目录：{stats.cleaned_dirs}" if stats.cleaned_dirs else ""
                 lines = [
-                    f"清洗转移：{stats.moved} | 清垃圾：{stats.deleted} | 撞名跳过：{stats.exists}",
+                    f"清洗转移：{stats.moved} | 清垃圾：{stats.deleted}{dir_part} | 撞名跳过：{stats.exists}",
                     f"隔离待处理：{stats.quarantined} | 未识别：{stats.unparsed} | 报错：{stats.errors}",
                 ]
                 q_items = [e["src"] for e in stats.events if e["action"] in ("QUARANTINE", "UNPARSED")][:5]
@@ -991,7 +992,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "自动扫描 115 云端下载目录：提纯番号/片名、清理广告杂文件，通过 WebDAV 云端秒移进待刮削目录（全程不挂 FUSE、不读视频流、绝不删云端文件夹）。",
+                                                            "text": "自动扫描 115 云端下载目录：提纯番号/片名、清理广告杂文件，通过 WebDAV 云端秒移进待刮削目录，并自动清理搬空后的空壳子目录（全程不挂 FUSE、绝不删分区根目录或非空目录）。",
                                                         },
                                                     }
                                                 ],
@@ -1411,6 +1412,8 @@ class CloudAdultStrm(_PluginBase):
             "DRY_MOVE": ("演练拟转移", "primary"),
             "DEL_JUNK": ("已清广告杂项", "info"),
             "DRY_DEL_JUNK": ("演练拟清杂", "info"),
+            "DEL_EMPTY_DIR": ("已清残留空目录", "info"),
+            "DRY_DEL_EMPTY_DIR": ("演练拟清空目录", "info"),
             "QUARANTINE": ("异常名已隔离", "warning"),
             "DRY_QUARANTINE": ("演练拟隔离", "warning"),
             "UNPARSED": ("未识别跳过", "default"),
@@ -1446,7 +1449,9 @@ class CloudAdultStrm(_PluginBase):
                 )
             summary_text = (
                 f"最近清洗转移：{last_org.get('time', '-')}（{'演练' if last_org.get('dry_run') else '正式'}）"
-                f" | 转移 {last_org.get('moved', 0)} / 清垃圾 {last_org.get('deleted', 0)} / 隔离 {last_org.get('quarantined', 0)} / 报错 {last_org.get('errors', 0)}"
+                f" | 转移 {last_org.get('moved', 0)} / 清垃圾 {last_org.get('deleted', 0)}"
+                + (f" / 清空目录 {last_org.get('cleaned_dirs', 0)}" if last_org.get("cleaned_dirs") else "")
+                + f" / 隔离 {last_org.get('quarantined', 0)} / 报错 {last_org.get('errors', 0)}"
             )
             sections.append(
                 {
