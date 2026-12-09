@@ -538,6 +538,111 @@ class TestCloudAdultStrm(unittest.TestCase):
         self.assertIn("/115open/media/adult/inbox/JP/JUR-583-LTX-U.mp4", dav.tree)
         self.assertIn("/115open/media/adult/inbox/JP/SSIS-999-U.mp4", dav.tree)
 
+    def test_v210_event_handoff_and_legacy_cloud_cleanup(self):
+        from cloudadultstrm.inode_index import derive_cloud_media_root
+        from cloudadultstrm.ltx_upgrader import LtxUpgrader, LtxUpgradeStore
+
+        # Media root derivation safety
+        self.assertEqual(derive_cloud_media_root("/115open/media/adult/inbox/JP"), "/115open/media/adult")
+        self.assertEqual(derive_cloud_media_root("/115open/media/adult"), "/115open/media/adult")
+
+        class FakeAVdb:
+            def list_ltx_articles(self, ltx_keywords=None):
+                return {"ABC-116": [{"tid": 9001, "number": "ABC-116", "title": "ABC-116 LTX"}]}
+
+            def list_ltx_downloaded_numbers(self, ltx_keywords=None):
+                return set()
+
+            def submit_download(self, tid, downloader, save_path):
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "in" / "JP"
+            lib_dir = root / "lib" / "JP"
+            in_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+
+            # Legacy library movie (NOT in inbox hardlink index, points directly to legacy /media/adult/JP/...)
+            lib_movie_dir = lib_dir / "ABC" / "ABC-116 女优 2026"
+            lib_movie_dir.mkdir(parents=True)
+            old_strm = lib_movie_dir / "ABC-116-破解-C.strm"
+            old_strm.write_text(
+                "http://192.168.1.100:18003/?pickcode=old&sha1=AAAA/media/adult/JP/ABC/ABC-116%20%E5%A5%B3%E4%BC%98%202026/ABC-116-%E7%A0%B4%E8%A7%A3-C.mp4",
+                encoding="utf-8",
+            )
+            old_strm.with_suffix(".nfo").write_text("<movie><dateadded>2026-08-01 10:00:00</dateadded></movie>", encoding="utf-8")
+            old_mi = Path(str(old_strm) + ".media-info.json")
+            old_mi.write_text("{}", encoding="utf-8")
+
+            rule = ZoneRule(
+                "/115open/云下载/adult/JP",
+                "/115open/media/adult/inbox/JP",
+                str(in_dir),
+                str(lib_dir),
+                "/115media/adult/JP",
+                "JP",
+            )
+            idx = InodeIndex(root / "inode.db")
+            idx.rebuild([rule])
+            store = LtxUpgradeStore(root / "ltx.db")
+            old_cloud = "/115open/media/adult/JP/ABC/ABC-116 女优 2026/ABC-116-破解-C.mp4"
+            new_cloud = "/115open/media/adult/inbox/JP/ABC-116-LTX.mp4"
+            dav = FakeDAV(
+                {
+                    "/115open/media/adult/JP/ABC/ABC-116 女优 2026": {"is_dir": True, "size": 0},
+                    old_cloud: {"is_dir": False, "size": 5_900_000_000},
+                    "/115open/media/adult/inbox/JP": {"is_dir": True, "size": 0},
+                    new_cloud: {"is_dir": False, "size": 6_900_000_000},
+                }
+            )
+            upgrader = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=FakeAVdb(), dav=dav,
+                dry_run=False, cutoff_date="2026-11-03", batch_limit=5,
+            )
+
+            # 1) Submit captures legacy old_cloud_path BEFORE wash deletes old_strm
+            r_sub = upgrader.run()
+            self.assertEqual(r_sub.submitted, 1)
+            row = store.get("ABC-116")
+            self.assertEqual(row["status"], "SUBMITTED")
+            self.assertEqual(row["old_cloud_path"], old_cloud)
+
+            # 2) Scraper washes: deletes old_strm and writes new LTX strm + valid NFO
+            old_strm.unlink()
+            new_strm = lib_movie_dir / "ABC-116-LTX破解.strm"
+            new_strm.write_text(
+                "http://192.168.1.100:18003/?pickcode=new&sha1=BBBB/media/adult/inbox/JP/ABC-116-LTX.mp4",
+                encoding="utf-8",
+            )
+            new_strm.with_suffix(".nfo").write_text("<movie><title>ABC-116 LTX</title></movie>", encoding="utf-8")
+
+            # 3) Emby fires library.deleted for old_strm -> Deleter hands off to LtxUpgrader immediately!
+            delete_audits = []
+
+            def on_wash(r, lib_p, siblings):
+                rep = upgrader.complete_single_code(r, "ABC-116", candidate_dir=lib_p.parent)
+                return rep.completed_replacements > 0
+
+            deleter = SafeCloudDeleter(
+                rules=[rule], index=idx, dav=dav, dry_run=False,
+                cooldown_seconds=0, audit_fn=lambda rec: delete_audits.append(rec),
+                on_wash_detected=on_wash,
+            )
+            res = deleter.handle_delete_event(
+                "/115media/adult/JP/ABC/ABC-116 女优 2026/ABC-116-破解-C.strm",
+                async_run=False,
+            )
+            self.assertEqual(res["status"], "HANDED_OFF_TO_LTX")
+            # Two-ledger separation: NO noise entry in Emby delete audit table!
+            self.assertEqual(len(delete_audits), 0)
+            # LTX queue immediately COMPLETED, legacy 115 single file deleted, new 115 untouched, stale sidecar cleaned!
+            self.assertEqual(store.get("ABC-116")["status"], "COMPLETED")
+            self.assertNotIn(old_cloud, dav.tree)
+            self.assertIn(new_cloud, dav.tree)
+            self.assertIn("/115open/media/adult/JP/ABC/ABC-116 女优 2026", dav.tree)  # Dir NEVER deleted!
+            self.assertFalse(old_mi.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

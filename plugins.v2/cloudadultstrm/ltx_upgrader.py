@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from .avdb_client import AVdbClient
-from .inode_index import InodeIndex, parse_cloud_path_from_strm
+from .inode_index import InodeIndex, derive_cloud_media_root, parse_cloud_path_from_strm
 from .models import ZoneRule
 from .sanitizer import parse_code
 from .webdav import WebDAVClient
@@ -363,12 +363,21 @@ class LtxUpgrader:
         rule: ZoneRule,
         by_code: Dict[str, List[Path]],
         report: LtxRunReport,
+        target_codes: Optional[Set[str]] = None,
     ) -> None:
-        """Build-before-break: clean old version ONLY after new LTX version is landed with valid NFO."""
+        """Build-before-break: clean old version ONLY after new LTX version is landed with valid NFO.
+
+        Supports cleaning both inbox-linked old files AND legacy-library direct 115 files (strictly single-file,
+        verified inside derived media root and guaranteed != new LTX cloud path).
+        """
         submitted_rows = [
-            r for r in self.store.list_by_status("SUBMITTED") if r["zone_name"] == rule.name
+            r for r in self.store.list_by_status("SUBMITTED")
+            if r["zone_name"] == rule.name
+            and (target_codes is None or str(r["code"]).upper() in target_codes)
         ]
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        allowed_media_root = derive_cloud_media_root(rule.cloud_inbox)
+        allowed_prefix = "/" + allowed_media_root.strip("/") + "/"
         for row in submitted_rows:
             code = row["code"]
             strms = by_code.get(code) or []
@@ -401,6 +410,17 @@ class LtxUpgrader:
             if not new_ltx_strms:
                 continue
 
+            new_strm = new_ltx_strms[0]
+            try:
+                new_strm_text = new_strm.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                new_strm_text = ""
+            if not new_strm_text.strip():
+                continue
+            new_cloud_path = parse_cloud_path_from_strm(
+                new_strm_text, rule.cloud_inbox, allowed_root=allowed_media_root
+            )
+
             if not self.cleanup_old_after_upgrade:
                 self.store.upsert(
                     code=code,
@@ -409,7 +429,7 @@ class LtxUpgrader:
                     status="COMPLETED",
                     old_library_path=row["old_library_path"],
                     completed_at=now_str,
-                    detail=f"新版 LTX 已入库（{new_ltx_strms[0].name}），按配置保留老版不自动删除",
+                    detail=f"新版 LTX 已入库（{new_strm.name}），按配置保留老版不自动删除",
                 )
                 report.completed_replacements += 1
                 continue
@@ -421,14 +441,22 @@ class LtxUpgrader:
                         "time": now_str,
                         "code": code,
                         "status": "DRY_CLEANUP_OLD",
-                        "detail": f"演练：检测到新版 {new_ltx_strms[0].name} 已入库，将安全清理老版 {old_lib.name}",
+                        "detail": f"演练：检测到新版 {new_strm.name} 已入库，将安全清理老版 {old_lib.name}",
                     }
                 )
                 continue
 
             # Execute safe old-version cleanup (only old files, never touches new LTX!)
             cleaned_parts = []
+            old_lib_cloud: Optional[str] = None
             if old_lib.is_file():
+                try:
+                    old_lib_text = old_lib.read_text(encoding="utf-8", errors="ignore")
+                    old_lib_cloud = parse_cloud_path_from_strm(
+                        old_lib_text, rule.cloud_inbox, allowed_root=allowed_media_root
+                    )
+                except OSError:
+                    old_lib_cloud = None
                 try:
                     os.unlink(old_lib)
                     cleaned_parts.append("老成品STRM")
@@ -437,15 +465,25 @@ class LtxUpgrader:
                     self._log(f"[LTX] 删除老成品失败 {old_lib}: {exc}")
                     continue
                 old_nfo = old_lib.with_suffix(".nfo")
-                if old_nfo.is_file() and old_nfo != new_ltx_strms[0].with_suffix(".nfo"):
+                if old_nfo.is_file() and old_nfo != new_strm.with_suffix(".nfo"):
                     try:
                         os.unlink(old_nfo)
                     except OSError:
                         pass
 
-            # Lookup old inbox & 115 cloud file via InodeIndex (with strict st_nlink==1 + cloud_inbox guard)
+            # Clean stale media-info sidecar of old STRM if present
+            old_mi = Path(str(old_lib) + ".media-info.json")
+            if old_mi.is_file() and str(old_mi) != str(new_strm) + ".media-info.json":
+                try:
+                    os.unlink(old_mi)
+                except OSError:
+                    pass
+
+            # Lookup old inbox & 115 cloud file (supports both new inbox hardlinks AND legacy direct library files)
             entry = self.index.lookup_by_library_path(str(old_lib))
             inbox_path_str = (entry or {}).get("inbox_path") or row.get("old_inbox_path") or ""
+            cloud_path: Optional[str] = None
+
             if inbox_path_str:
                 inbox_p = Path(inbox_path_str)
                 if inbox_p.is_file() and inbox_p.stat().st_nlink == 1:
@@ -454,13 +492,18 @@ class LtxUpgrader:
                     except OSError:
                         live_strm = ""
                     cloud_path = (
-                        parse_cloud_path_from_strm(live_strm, rule.cloud_inbox)
+                        parse_cloud_path_from_strm(live_strm, rule.cloud_inbox, allowed_root=allowed_media_root)
                         or (entry or {}).get("cloud_path")
                         or row.get("old_cloud_path")
+                        or old_lib_cloud
                         or ""
                     )
-                    cloud_prefix = "/" + rule.cloud_inbox.strip("/") + "/"
-                    if self.dav and cloud_path and cloud_path.startswith(cloud_prefix):
+                    if (
+                        self.dav
+                        and cloud_path
+                        and cloud_path.startswith(allowed_prefix)
+                        and cloud_path != new_cloud_path
+                    ):
                         if self.dav.delete_file(cloud_path, dry_run=False):
                             cleaned_parts.append("老115源文件")
                     try:
@@ -469,14 +512,27 @@ class LtxUpgrader:
                     except OSError:
                         pass
                 self.index.remove_by_library_path(str(old_lib))
+            else:
+                # Legacy library movie (no inbox hardlink): delete exact old 115 single file recorded before wash
+                cloud_path = old_lib_cloud or row.get("old_cloud_path") or (entry or {}).get("cloud_path") or ""
+                if (
+                    self.dav
+                    and cloud_path
+                    and cloud_path.startswith(allowed_prefix)
+                    and cloud_path != new_cloud_path
+                ):
+                    if self.dav.delete_file(cloud_path, dry_run=False):
+                        cleaned_parts.append("老库115源文件")
 
-            detail = f"新版 {new_ltx_strms[0].name} 已入库，已安全清理：{' + '.join(cleaned_parts) or '无残留老文件'}"
+            detail = f"新版 {new_strm.name} 已入库，已安全清理：{' + '.join(cleaned_parts) or '老成品已由刮削器替换'}"
             self.store.upsert(
                 code=code,
                 zone_name=rule.name,
                 reason=row["reason"],
                 status="COMPLETED",
                 old_library_path=row["old_library_path"],
+                old_inbox_path=inbox_path_str,
+                old_cloud_path=cloud_path or "",
                 completed_at=now_str,
                 detail=detail,
             )
@@ -485,6 +541,32 @@ class LtxUpgrader:
                 {"time": now_str, "code": code, "status": "COMPLETED", "detail": detail}
             )
             self._log(f"[LTX] COMPLETED {code}: {detail}")
+
+    def complete_single_code(self, rule: ZoneRule, code: str, candidate_dir: Optional[Path] = None) -> LtxRunReport:
+        """Lightweight event-driven handoff: finalize a single SUBMITTED code without full library scan or AVdb call."""
+        report = LtxRunReport()
+        norm_code = (code or "").strip().upper()
+        if not norm_code:
+            return report
+        existing = self.store.get(norm_code)
+        if not existing or existing.get("status") != "SUBMITTED" or existing.get("zone_name") != rule.name:
+            return report
+        strms: List[Path] = []
+        search_dirs: List[Path] = []
+        if candidate_dir and candidate_dir.is_dir():
+            search_dirs.append(candidate_dir)
+        old_parent = Path(existing.get("old_library_path") or "").parent
+        if old_parent.is_dir() and old_parent not in search_dirs:
+            search_dirs.append(old_parent)
+        seen: Set[str] = set()
+        for d in search_dirs:
+            for p in d.glob("*.strm"):
+                if p.is_file() and str(p) not in seen:
+                    seen.add(str(p))
+                    strms.append(p)
+        by_code: Dict[str, List[Path]] = {norm_code: strms} if strms else self._scan_library_by_code(rule)
+        self._phase_a_complete_landed_upgrades(rule, by_code, report, target_codes={norm_code})
+        return report
 
     def run(self) -> LtxRunReport:
         report = LtxRunReport()
@@ -600,6 +682,17 @@ class LtxUpgrader:
                 idx_entry = self.index.lookup_by_library_path(str(primary_strm)) or {}
                 old_inbox = idx_entry.get("inbox_path") or ""
                 old_cloud = idx_entry.get("cloud_path") or ""
+                if not old_cloud:
+                    # Legacy library movie not in inbox hardlink index: snapshot its exact 115 path before wash!
+                    try:
+                        raw_strm = primary_strm.read_text(encoding="utf-8", errors="ignore")
+                        old_cloud = parse_cloud_path_from_strm(
+                            raw_strm,
+                            rule.cloud_inbox,
+                            allowed_root=derive_cloud_media_root(rule.cloud_inbox),
+                        ) or ""
+                    except OSError:
+                        old_cloud = ""
 
                 if submitted_this_run >= self.batch_limit:
                     self.store.upsert(

@@ -40,6 +40,7 @@ class SafeCloudDeleter:
         logger_fn: Optional[Callable[[str], None]] = None,
         audit_fn: Optional[Callable[[dict], None]] = None,
         notify_fn: Optional[Callable[[str, str], None]] = None,
+        on_wash_detected: Optional[Callable[[ZoneRule, Path, List[Path]], bool]] = None,
     ) -> None:
         self.rules = rules
         self.index = index
@@ -52,6 +53,7 @@ class SafeCloudDeleter:
         self._log = logger_fn or (lambda msg: None)
         self._audit = audit_fn or (lambda rec: None)
         self._notify = notify_fn or (lambda title, text: None)
+        self._on_wash_detected = on_wash_detected
         self._event_times: Deque[float] = collections.deque()
         self._lock = threading.Lock()
         self._in_flight: set = set()
@@ -204,14 +206,38 @@ class SafeCloudDeleter:
             if lib_p.parent.is_dir():
                 sibling_strms = [p for p in lib_p.parent.glob("*.strm") if p.is_file()]
                 if sibling_strms:
-                    rec = self._make_record("SKIP_WASH_SIBLING", rule.name, local_lib_path, detail=f"同目录存在其他 STRM（疑似洗版/重命名）：{sibling_strms[0].name}")
+                    if self._on_wash_detected:
+                        try:
+                            if self._on_wash_detected(rule, lib_p, sibling_strms):
+                                self._log(f"[Deleter] HANDED_OFF_TO_LTX {local_lib_path} -> {sibling_strms[0].name}")
+                                return self._make_record(
+                                    "HANDED_OFF_TO_LTX",
+                                    rule.name,
+                                    local_lib_path,
+                                    detail=f"已交由 LTX 洗版模块自动验收并清理旧版：{sibling_strms[0].name}",
+                                )
+                        except Exception as exc:
+                            self._log(f"[Deleter] wash handoff error for {local_lib_path}: {exc}")
+                    rec = self._make_record("SKIP_WASH_SIBLING", rule.name, local_lib_path, detail=f"同目录已存在新版 STRM（洗版/换源保护，未删 115）：{sibling_strms[0].name}")
                     self._log(f"[Deleter] SKIP_WASH_SIBLING {local_lib_path}")
                     self._audit(rec)
                     return rec
 
             # Guard 2b: check recent .ngi-wash-recycle activity for this code
             if self._has_recent_wash_activity(rule, lib_p):
-                rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="检测到近期洗版回收记录，已自动避让")
+                if self._on_wash_detected:
+                    try:
+                        if self._on_wash_detected(rule, lib_p, []):
+                            self._log(f"[Deleter] HANDED_OFF_TO_LTX (recycle) {local_lib_path}")
+                            return self._make_record(
+                                "HANDED_OFF_TO_LTX",
+                                rule.name,
+                                local_lib_path,
+                                detail="检测到洗版回收记录，已交由 LTX 洗版模块自动验收清理",
+                            )
+                    except Exception as exc:
+                        self._log(f"[Deleter] wash recycle handoff error for {local_lib_path}: {exc}")
+                rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="检测到近期洗版回收记录（保护不删 115）")
                 self._log(f"[Deleter] SKIP_WASH_RECYCLE {local_lib_path}")
                 self._audit(rec)
                 return rec

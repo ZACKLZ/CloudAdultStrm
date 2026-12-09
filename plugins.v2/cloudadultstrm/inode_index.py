@@ -20,19 +20,40 @@ from .models import ZoneRule
 ONESTRM_MEDIA_PATH_RE = re.compile(r"sha1=[A-Fa-f0-9]+(/.*)$")
 
 
-def parse_cloud_path_from_strm(strm_content: str, cloud_inbox: str) -> Optional[str]:
+def derive_cloud_media_root(cloud_inbox: str) -> str:
+    """Derive the shared 115 media root containing both inbox and legacy library zones.
+
+    Example:
+        '/115open/media/adult/inbox/JP' -> '/115open/media/adult'
+    Refuses to walk above depth 3 (e.g. never returns '/' or '/115open' or '/115open/media').
+    """
+    norm = "/" + (cloud_inbox or "").strip("/")
+    parts = [p for p in PurePosixPath(norm).parts if p != "/"]
+    if len(parts) >= 5:
+        return "/" + "/".join(parts[:-2])
+    if len(parts) == 4:
+        return "/" + "/".join(parts[:-1])
+    return norm
+
+
+def parse_cloud_path_from_strm(
+    strm_content: str,
+    cloud_inbox: str,
+    allowed_root: Optional[str] = None,
+) -> Optional[str]:
     """Resolve the exact WebDAV cloud file path from a .strm file's first line.
 
     Supports:
     - OneStrm format: http://host:port/?pickcode=...&sha1=.../media/adult/inbox/JP/file.mp4
     - Standard URL path format: http://host:port/d/115open/media/adult/inbox/JP/file.mp4
     - Direct POSIX path format: /115open/media/adult/inbox/JP/file.mp4
-    Always verifies the resolved path lives strictly inside cloud_inbox!
+    Always verifies the resolved path lives strictly inside allowed_root (defaults to cloud_inbox)!
     """
     line = (strm_content or "").strip().splitlines()[0].strip() if (strm_content or "").strip() else ""
     if not line:
         return None
     cloud_inbox_norm = "/" + cloud_inbox.strip("/")
+    allowed_norm = "/" + (allowed_root or cloud_inbox).strip("/")
 
     # Derive optional mount root prefix (e.g. '/115open') before '/media/...'
     mount_prefix = ""
@@ -47,10 +68,12 @@ def parse_cloud_path_from_strm(strm_content: str, cloud_inbox: str) -> Optional[
     elif line.startswith(("http://", "https://")):
         parsed = urllib.parse.urlparse(line)
         url_path = urllib.parse.unquote(parsed.path)
-        idx = url_path.find(cloud_inbox_norm + "/")
-        if idx != -1:
-            candidate = url_path[idx:]
-        elif mount_prefix and "/media/" in url_path:
+        for prefix in (cloud_inbox_norm, allowed_norm):
+            idx = url_path.find(prefix + "/")
+            if idx != -1:
+                candidate = url_path[idx:]
+                break
+        if not candidate and mount_prefix and "/media/" in url_path:
             rel = url_path[url_path.find("/media/"):]
             candidate = mount_prefix + rel
     elif line.startswith("/"):
@@ -59,7 +82,7 @@ def parse_cloud_path_from_strm(strm_content: str, cloud_inbox: str) -> Optional[
     if not candidate:
         return None
     candidate = "/" + candidate.lstrip("/")
-    if not candidate.startswith(cloud_inbox_norm + "/"):
+    if not candidate.startswith(allowed_norm + "/"):
         return None
     # Prevent path traversal
     if ".." in PurePosixPath(candidate).parts:

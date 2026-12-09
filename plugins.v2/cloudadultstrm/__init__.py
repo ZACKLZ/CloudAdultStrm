@@ -37,7 +37,7 @@ from .ltx_upgrader import (
 )
 from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
 from .organizer import CloudOrganizer
-from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS
+from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS, parse_code
 from .webdav import WebDAVClient
 
 MAX_AUDIT_ITEMS = 80
@@ -49,7 +49,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/CloudAdultStrm/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.0.4"
+    plugin_version = "2.1.0"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -188,6 +188,7 @@ class CloudAdultStrm(_PluginBase):
             logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
             audit_fn=self._append_delete_audit,
             notify_fn=self._send_notify,
+            on_wash_detected=self._on_wash_handoff_to_ltx,
         )
 
         # Handle one-click immediate actions (reset flags after triggering)
@@ -243,6 +244,70 @@ class CloudAdultStrm(_PluginBase):
         cur = self.get_data("organize_audit") or []
         merged = (events + cur)[:MAX_AUDIT_ITEMS]
         self.save_data("organize_audit", merged)
+
+    def _build_ltx_upgrader(self, avdb=None, emby_dates: Optional[Dict[str, int]] = None) -> LtxUpgrader:
+        return LtxUpgrader(
+            rules=self._rules,
+            store=self._ltx_store,
+            index=self._index,
+            avdb=avdb,
+            dav=self._build_dav(),
+            dry_run=self._ltx_dry_run,
+            upgrade_censored=self._ltx_upgrade_censored,
+            upgrade_old_crack=self._ltx_upgrade_old_crack,
+            cleanup_old_after_upgrade=self._ltx_cleanup_old,
+            cutoff_date=self._ltx_cutoff_date,
+            ltx_search_keywords=self._ltx_search_keywords,
+            already_ltx_keywords=self._ltx_already_keywords,
+            old_crack_keywords=self._ltx_old_crack_keywords,
+            exclude_prefixes=self._ltx_exclude_prefixes,
+            downloader=self._avdb_downloader,
+            batch_limit=self._ltx_batch_limit,
+            emby_dates=emby_dates or {},
+            logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
+        )
+
+    def _finalize_ltx_code(self, rule: ZoneRule, code: str, candidate_dir: Path, allow_retry: bool = True) -> bool:
+        if not self._ltx_store or not self._index:
+            return False
+        with self._ltx_lock:
+            upgrader = self._build_ltx_upgrader()
+            rep = upgrader.complete_single_code(rule, code, candidate_dir=candidate_dir)
+        if rep.completed_replacements > 0:
+            ev = rep.events[0] if rep.events else {}
+            detail = ev.get("detail") or "新版已入库并清理老版"
+            self._send_notify(
+                f"115成人STRM管家 · 洗版完成（{code}）",
+                f"番号：{code}\n结果：{detail}",
+            )
+            return True
+        if allow_retry:
+            def _delayed():
+                time.sleep(30)
+                try:
+                    self._finalize_ltx_code(rule, code, candidate_dir, allow_retry=False)
+                except Exception as exc:
+                    logger.warning(f"[CloudAdultStrm] LTX 延迟验收 {code} 异常：{exc}")
+            threading.Thread(target=_delayed, daemon=True, name=f"cas-ltx-fin-{code[:16]}").start()
+        return False
+
+    def _on_wash_handoff_to_ltx(self, rule: ZoneRule, lib_p: Path, sibling_strms: List[Path]) -> bool:
+        """Event-driven handoff: when Emby delete event is caused by an active LTX wash, finalize it immediately
+        and keep Emby delete audit table clean of wash noise."""
+        if not self._ltx_enabled or not self._ltx_store:
+            return False
+        code = (
+            parse_code(lib_p.name, rule.region)
+            or parse_code(lib_p.parent.name, rule.region)
+            or (parse_code(sibling_strms[0].name, rule.region) if sibling_strms else "")
+        )
+        if not code:
+            return False
+        row = self._ltx_store.get(code.upper())
+        if not row or row.get("status") != "SUBMITTED":
+            return False
+        self._finalize_ltx_code(rule, code.upper(), lib_p.parent, allow_retry=True)
+        return True
 
     def _append_delete_audit(self, record: dict) -> None:
         cur = self.get_data("delete_audit") or []
@@ -1063,17 +1128,17 @@ class CloudAdultStrm(_PluginBase):
                 }
             )
 
-        # 2. Delete sync audit table (通俗中文标签)
+        # 2. Delete sync audit table (通俗中文标签：结果·原因)
         delete_status_map = {
             "DELETE_OK": ("已删115和本地STRM", "success"),
             "DELETE_INBOX_ONLY": ("115无文件·已清残留STRM", "info"),
             "DRY_DELETE": ("演练命中（未真删）", "primary"),
-            "SKIP_STILL_EXISTS": ("跳过·文件还在", "default"),
-            "SKIP_WASH_SIBLING": ("跳过·正在洗版", "warning"),
-            "SKIP_WASH_RECYCLE": ("跳过·刚洗过版", "warning"),
-            "SKIP_NO_INDEX": ("跳过·老库片源", "default"),
-            "SKIP_INBOX_GONE": ("跳过·本地已清空", "default"),
-            "SKIP_STILL_LINKED": ("跳过·仍有其他硬链", "warning"),
+            "SKIP_STILL_EXISTS": ("未删115·片源仍在", "default"),
+            "SKIP_WASH_SIBLING": ("未删115·保留新版", "default"),
+            "SKIP_WASH_RECYCLE": ("未删115·刚洗版保护", "default"),
+            "SKIP_NO_INDEX": ("未删115·老库片源", "default"),
+            "SKIP_INBOX_GONE": ("未删115·本地已空", "default"),
+            "SKIP_STILL_LINKED": ("未删115·仍有硬链", "warning"),
             "SKIP_PATH_OUTSIDE": ("拦截·路径超出范围", "error"),
             "CIRCUIT_BREAKER": ("已熔断·防批量误删", "error"),
             "ERR_NO_WEBDAV": ("未配WebDAV", "error"),
@@ -1243,8 +1308,8 @@ class CloudAdultStrm(_PluginBase):
         ltx_rows_data = self._ltx_store.recent(25) if self._ltx_store else []
         ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
         ltx_status_map = {
-            "CANDIDATE": ("待推送升级", "info"),
-            "SUBMITTED": ("已推AVdb·待入库", "primary"),
+            "CANDIDATE": ("待推送下载", "info"),
+            "SUBMITTED": ("已推送AVdb下载", "primary"),
             "COMPLETED": ("已完成洗版", "success"),
             "REVIEW": ("需人工复核", "warning"),
             "FAILED": ("推送失败", "error"),
