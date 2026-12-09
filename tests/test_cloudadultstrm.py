@@ -26,12 +26,33 @@ if "app" not in sys.modules:
     app_m = types.ModuleType("app")
     schemas_m = types.ModuleType("app.schemas")
     types_m = types.ModuleType("app.schemas.types")
+    from enum import Enum
+
     class _EventType:
         WebhookMessage = "webhook.message"
-    class _MessageType:
-        Plugin = "plugin"
+
+    class _MessageType(Enum):
+        Plugin = "插件"
+        Organize = "整理入库"
+        MediaServer = "媒体服务器"
+        Download = "资源下载"
+        Manual = "手动处理"
+        Other = "其它"
+
+    class _NotificationChannel(Enum):
+        Wechat = "微信"
+        Feishu = "飞书"
+        Telegram = "Telegram"
+        DingTalk = "钉钉"
+        Slack = "Slack"
+        Discord = "Discord"
+        SynologyChat = "SynologyChat"
+        VoceChat = "VoceChat"
+        WebPush = "WebPush"
+
     types_m.EventType = _EventType
     types_m.MessageType = _MessageType
+    types_m.NotificationChannel = _NotificationChannel
     schemas_m.WebhookEventInfo = object
     plugins_m = types.ModuleType("app.plugins")
     class _PluginBase:
@@ -642,6 +663,149 @@ class TestCloudAdultStrm(unittest.TestCase):
             self.assertIn(new_cloud, dav.tree)
             self.assertIn("/115open/media/adult/JP/ABC/ABC-116 女优 2026", dav.tree)  # Dir NEVER deleted!
             self.assertFalse(old_mi.exists())
+
+
+class TestPluginV211Features(unittest.TestCase):
+    """Tests for v2.1.1: targeted notify routing, human health report, tab UI & post-LTX organize."""
+
+    def test_targeted_notify_routing(self):
+        from app.schemas.types import MessageType, NotificationChannel
+
+        sent = []
+        plugin = CloudAdultStrm()
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        # Default: follow MP global routing (no explicit channel, Plugin mtype)
+        plugin.init_plugin({"enabled": True, "notify": True})
+        plugin._send_notify("标题A", "内容A")
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("channel", sent[0])
+        self.assertEqual(sent[0]["mtype"], MessageType.Plugin)
+
+        # Targeted WeChat + Organize (bypasses WebPush/PushPlus without touching MP global switches)
+        plugin.init_plugin({
+            "enabled": True,
+            "notify": True,
+            "notify_channel": "Wechat",
+            "notify_mtype": "Organize",
+        })
+        plugin._send_notify("标题B", "内容B")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[1]["channel"], NotificationChannel.Wechat)
+        self.assertEqual(sent[1]["mtype"], MessageType.Organize)
+
+    def test_human_readable_health_notify_and_dashboard(self):
+        report = {
+            "checked_at": "2026-12-09 21:14:06",
+            "indexed_links": 313,
+            "total_issues": 46,
+            "zones": [
+                {
+                    "zone": "JP:JP",
+                    "inbox_total": 19,
+                    "inbox_unlinked": 0,
+                    "lib_total": 1164,
+                    "missing_nfo": 0,
+                    "bad_xml": 0,
+                    "missing_poster": 0,
+                },
+                {
+                    "zone": "EN:EN",
+                    "inbox_total": 76,
+                    "inbox_unlinked": 0,
+                    "lib_total": 327,
+                    "missing_nfo": 0,
+                    "bad_xml": 0,
+                    "missing_poster": 0,
+                },
+                {
+                    "zone": "CN:CN",
+                    "inbox_total": 218,
+                    "inbox_unlinked": 0,
+                    "lib_total": 240,
+                    "missing_nfo": 0,
+                    "bad_xml": 0,
+                    "missing_poster": 46,
+                },
+            ],
+        }
+        text = CloudAdultStrm._format_health_notify_text(report)
+        self.assertEqual(
+            text,
+            "时间：2026-12-09 21:14:06 ｜ 硬链索引：313 部\n"
+            "- JP：已入库 1164 部（硬链 19 / 漏刮 0）｜全部正常\n"
+            "- EN：已入库 327 部（硬链 76 / 漏刮 0）｜全部正常\n"
+            "- CN：已入库 240 部（硬链 218 / 漏刮 0）｜缺封面 46",
+        )
+        self.assertNotIn("入箱", text)
+        self.assertNotIn("JP:JP", text)
+
+    def test_form_layout_clean_top_and_tabbed_triggers(self):
+        plugin = CloudAdultStrm()
+        plugin.init_plugin({"enabled": True})
+        form, defaults = plugin.get_form()
+        self.assertEqual(defaults["notify_channel"], "")
+        self.assertEqual(defaults["notify_mtype"], "Plugin")
+
+        vform_children = form[0]["content"]
+        # Top row has only 2 switches: enabled & notify
+        top_models = [
+            col["content"][0]["props"]["model"]
+            for col in vform_children[0]["content"]
+        ]
+        self.assertEqual(top_models, ["enabled", "notify"])
+
+        # Second row has notify_channel & notify_mtype
+        notify_row_models = [
+            col["content"][0]["props"]["model"]
+            for col in vform_children[1]["content"]
+        ]
+        self.assertEqual(notify_row_models, ["notify_channel", "notify_mtype"])
+
+        # Verify each one-shot trigger lives inside its corresponding tab
+        def _collect_models(node):
+            found = []
+            if isinstance(node, dict):
+                props = node.get("props") or {}
+                if "model" in props:
+                    found.append(props["model"])
+                for child in node.get("content") or []:
+                    found.extend(_collect_models(child))
+            return found
+
+        vwindow = [c for c in vform_children if c.get("component") == "VWindow"][0]
+        tabs_by_val = {item["props"]["value"]: _collect_models(item) for item in vwindow["content"]}
+        self.assertIn("run_organize_now", tabs_by_val["organize"])
+        self.assertIn("run_inspect_now", tabs_by_val["inspect"])
+        self.assertIn("run_ltx_now", tabs_by_val["ltx"])
+
+    def test_post_ltx_organize_followup_triggers_and_cancels(self):
+        import threading as _threading
+        import time as _time
+
+        plugin = CloudAdultStrm()
+        plugin.POST_LTX_ORGANIZE_DELAYS = (0.01, 0.03)
+        plugin.init_plugin({"enabled": True, "organize_enabled": True})
+        calls = []
+        done = _threading.Event()
+
+        def _fake_org():
+            calls.append(_time.monotonic())
+            if len(calls) >= 2:
+                done.set()
+
+        plugin.run_organize_task = _fake_org
+        plugin._schedule_post_ltx_organize(1)
+        self.assertTrue(done.wait(timeout=2.0))
+        self.assertEqual(len(calls), 2)
+
+        # Cancellation via stop_service prevents further executions
+        calls.clear()
+        plugin.POST_LTX_ORGANIZE_DELAYS = (0.2, 0.4)
+        plugin._schedule_post_ltx_organize(1)
+        plugin.stop_service()
+        _time.sleep(0.35)
+        self.assertEqual(len(calls), 0)
 
 
 if __name__ == "__main__":

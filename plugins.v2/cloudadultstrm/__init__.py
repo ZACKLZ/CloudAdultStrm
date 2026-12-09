@@ -19,6 +19,12 @@ from apscheduler.triggers.cron import CronTrigger
 from app import schemas
 from app.plugins import _PluginBase
 from app.schemas.types import EventType, MessageType
+
+try:
+    from app.schemas.types import NotificationChannel
+except ImportError:  # pragma: no cover - fallback for minimal test stubs
+    NotificationChannel = None  # type: ignore[assignment]
+
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 
@@ -44,21 +50,26 @@ MAX_AUDIT_ITEMS = 80
 
 
 class CloudAdultStrm(_PluginBase):
-    """115 成人 STRM 自动化管家（云端入箱清洗 + Emby 删片联动清 115 + 健康巡检）。"""
+    """115 成人 STRM 自动化管家（云端清洗转移 + Emby 删片联动清 115 + 健康巡检 + LTX 破解洗版）。"""
 
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/CloudAdultStrm/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.0"
+    plugin_version = "2.1.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
     plugin_order = 25
     auth_level = 1
 
+    # Post-LTX follow-up organize schedule (seconds after LTX submit)
+    POST_LTX_ORGANIZE_DELAYS: Tuple[float, ...] = (120.0, 600.0)
+
     # Runtime state
     _enabled: bool = False
     _notify: bool = True
+    _notify_channel: str = ""
+    _notify_mtype: str = "Plugin"
     _webdav_url: str = ""
     _webdav_user: str = ""
     _webdav_pass: str = ""
@@ -114,13 +125,20 @@ class CloudAdultStrm(_PluginBase):
     _deleter: Optional[SafeCloudDeleter] = None
     _organize_lock = threading.Lock()
     _ltx_lock = threading.Lock()
+    _post_ltx_stop_event: Optional[threading.Event] = None
     _avdb_ltx_cache_ts: float = 0.0
     _avdb_ltx_cache_codes: set = set()
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         config = config or {}
+        if self._post_ltx_stop_event is not None:
+            self._post_ltx_stop_event.set()
+        self._post_ltx_stop_event = threading.Event()
+
         self._enabled = bool(config.get("enabled", False))
         self._notify = bool(config.get("notify", True))
+        self._notify_channel = (config.get("notify_channel") or "").strip()
+        self._notify_mtype = (config.get("notify_mtype") or "Plugin").strip() or "Plugin"
         self._webdav_url = (config.get("webdav_url") or "").strip()
         self._webdav_user = (config.get("webdav_user") or "").strip()
         self._webdav_pass = config.get("webdav_pass") or ""
@@ -230,11 +248,43 @@ class CloudAdultStrm(_PluginBase):
             password=self._webdav_pass,
         )
 
+    def _resolve_notify_channel(self):
+        name = (self._notify_channel or "").strip()
+        if not name or NotificationChannel is None:
+            return None
+        ch = getattr(NotificationChannel, name, None)
+        if ch is not None:
+            return ch
+        low = name.lower()
+        try:
+            for member in NotificationChannel:  # type: ignore[union-attr]
+                if member.name.lower() == low or str(member.value).lower() == low:
+                    return member
+        except TypeError:
+            pass
+        logger.warning(f"[CloudAdultStrm] 未知通知渠道配置 '{name}'，将回退到 MP 全局路由")
+        return None
+
+    def _resolve_notify_mtype(self):
+        name = (self._notify_mtype or "Plugin").strip() or "Plugin"
+        mt = getattr(MessageType, name, None)
+        if mt is not None:
+            return mt
+        return MessageType.Plugin
+
     def _send_notify(self, title: str, text: str) -> None:
         if not self._notify:
             return
         try:
-            self.post_message(mtype=MessageType.Plugin, title=title, text=text)
+            kwargs: Dict[str, Any] = {
+                "mtype": self._resolve_notify_mtype(),
+                "title": title,
+                "text": text,
+            }
+            channel = self._resolve_notify_channel()
+            if channel is not None:
+                kwargs["channel"] = channel
+            self.post_message(**kwargs)
         except Exception as exc:
             logger.warning(f"[CloudAdultStrm] Notification failed: {exc}")
 
@@ -400,6 +450,38 @@ class CloudAdultStrm(_PluginBase):
         finally:
             self._organize_lock.release()
 
+    @staticmethod
+    def _short_zone_name(raw_zone: Any) -> str:
+        s = str(raw_zone or "")
+        return s.split(":", 1)[-1] if ":" in s else s
+
+    @staticmethod
+    def _format_health_issue_summary(z: dict) -> str:
+        issues: List[str] = []
+        missing_nfo = int(z.get("missing_nfo", 0) or 0)
+        bad_xml = int(z.get("bad_xml", 0) or 0)
+        missing_poster = int(z.get("missing_poster", 0) or 0)
+        if missing_nfo > 0:
+            issues.append(f"缺NFO {missing_nfo}")
+        if bad_xml > 0:
+            issues.append(f"坏XML {bad_xml}")
+        if missing_poster > 0:
+            issues.append(f"缺封面 {missing_poster}")
+        return " / ".join(issues) if issues else "全部正常"
+
+    @classmethod
+    def _format_health_notify_text(cls, report: dict) -> str:
+        lines = [f"时间：{report.get('checked_at', '-')} ｜ 硬链索引：{report.get('indexed_links', 0)} 部"]
+        for z in report.get("zones") or []:
+            zone_label = cls._short_zone_name(z.get("zone", ""))
+            status_text = cls._format_health_issue_summary(z)
+            lines.append(
+                f"- {zone_label}：已入库 {z.get('lib_total', 0)} 部"
+                f"（硬链 {z.get('inbox_total', 0)} / 漏刮 {z.get('inbox_unlinked', 0)}）"
+                f"｜{status_text}"
+            )
+        return "\n".join(lines)
+
     def run_inspect_task(self) -> Optional[dict]:
         if not self._enabled or not self._rules or not self._index:
             return None
@@ -412,18 +494,12 @@ class CloudAdultStrm(_PluginBase):
         )
 
         if report["total_issues"] > 0 or not self._inspect_only_on_issue:
-            lines = [f"时间：{report['checked_at']} | 硬链索引：{report['indexed_links']} 条"]
-            for z in report["zones"]:
-                lines.append(
-                    f"- [{z['zone']}] 入箱 {z['inbox_total']}（未硬链 {z['inbox_unlinked']}）"
-                    f" | 成品 {z['lib_total']}（缺NFO {z['missing_nfo']} / 坏XML {z['bad_xml']} / 缺图 {z['missing_poster']}）"
-                )
             title = (
                 f"115成人STRM管家 · 健康巡检异常 ({report['total_issues']} 项)"
                 if report["total_issues"] > 0
                 else "115成人STRM管家 · 健康巡检正常"
             )
-            self._send_notify(title, "\n".join(lines))
+            self._send_notify(title, self._format_health_notify_text(report))
         return report
 
     # ------------------------------------------------------------------
@@ -492,6 +568,40 @@ class CloudAdultStrm(_PluginBase):
             )
         return services
 
+    def _schedule_post_ltx_organize(self, submitted_count: int) -> None:
+        """Schedule delayed cloud organize runs after LTX submissions so 115 downloads get moved promptly."""
+        if submitted_count <= 0 or not self._organize_enabled:
+            return
+        if self._post_ltx_stop_event is not None:
+            self._post_ltx_stop_event.set()
+        stop_ev = threading.Event()
+        self._post_ltx_stop_event = stop_ev
+        delays = tuple(self.POST_LTX_ORGANIZE_DELAYS)
+
+        def _worker() -> None:
+            prev = 0.0
+            for idx, total_sec in enumerate(delays, 1):
+                wait_sec = max(0.0, float(total_sec) - prev)
+                prev = float(total_sec)
+                if stop_ev.wait(timeout=wait_sec):
+                    return
+                if not self._enabled or not self._organize_enabled:
+                    return
+                logger.info(
+                    f"[CloudAdultStrm] LTX 洗版推送后自动触发第 {idx}/{len(delays)} 次云端清洗转移"
+                    f"（+{int(round(total_sec / 60.0))} 分钟）"
+                )
+                try:
+                    self.run_organize_task()
+                except Exception as exc:
+                    logger.warning(f"[CloudAdultStrm] LTX 接力清洗转移异常：{exc}")
+
+        threading.Thread(target=_worker, name="CloudAdultStrm-PostLtxOrganize", daemon=True).start()
+        mins_desc = " / ".join(f"+{int(round(d / 60.0))}分钟" for d in delays)
+        logger.info(
+            f"[CloudAdultStrm] 已预约 LTX 洗版后自动清洗转移（本次推送 {submitted_count} 部，将在 {mins_desc} 自动搬运）"
+        )
+
     def run_ltx_upgrade_task(self) -> Optional[dict]:
         if not self._rules or not self._ltx_store or not self._index:
             return None
@@ -540,15 +650,25 @@ class CloudAdultStrm(_PluginBase):
                 **report.to_dict(),
             }
             self.save_data("last_ltx_summary", summary)
+            scheduled_followup = False
+            if not self._ltx_dry_run and report.submitted > 0 and self._organize_enabled:
+                self._schedule_post_ltx_organize(report.submitted)
+                scheduled_followup = True
             if report.submitted or report.dry_would_submit or report.completed_replacements or report.errors:
                 mode = "（演练模式）" if self._ltx_dry_run else ""
+                notify_lines = [
+                    f"扫描 JP 片库：{report.scanned_movies} 部",
+                    f"命中待升级：{report.candidates_found} 部（复核 {report.review_items} 部）",
+                    f"本次推送：{report.dry_would_submit if self._ltx_dry_run else report.submitted} 部",
+                    f"新版已入库并清理老版：{report.dry_would_cleanup_old if self._ltx_dry_run else report.completed_replacements} 部",
+                    f"异常：{report.errors} 条",
+                ]
+                if scheduled_followup:
+                    mins_desc = " / ".join(f"+{int(round(d / 60.0))} 分钟" for d in self.POST_LTX_ORGANIZE_DELAYS)
+                    notify_lines.append(f"后续接力：已预约 {mins_desc} 自动清洗转移")
                 self._send_notify(
                     f"115成人STRM管家 · LTX 破解洗版报告{mode}",
-                    f"扫描 JP 片库：{report.scanned_movies} 部\n"
-                    f"命中待升级：{report.candidates_found} 部（复核 {report.review_items} 部）\n"
-                    f"本次推送：{report.dry_would_submit if self._ltx_dry_run else report.submitted} 部\n"
-                    f"新版已入库并清理老版：{report.dry_would_cleanup_old if self._ltx_dry_run else report.completed_replacements} 部\n"
-                    f"异常：{report.errors} 条",
+                    "\n".join(notify_lines),
                 )
             return summary
         except Exception as exc:
@@ -559,9 +679,29 @@ class CloudAdultStrm(_PluginBase):
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         zone_presets = ["JP", "EN", "CN", "KR", "VR"]
+        notify_channel_items = [
+            {"title": "跟随 MP 全局设置", "value": ""},
+            {"title": "企业微信 (Wechat)", "value": "Wechat"},
+            {"title": "飞书 (Feishu)", "value": "Feishu"},
+            {"title": "Telegram", "value": "Telegram"},
+            {"title": "钉钉 (DingTalk)", "value": "DingTalk"},
+            {"title": "Slack", "value": "Slack"},
+            {"title": "Discord", "value": "Discord"},
+            {"title": "SynologyChat", "value": "SynologyChat"},
+            {"title": "VoceChat", "value": "VoceChat"},
+            {"title": "网页推送 (WebPush)", "value": "WebPush"},
+        ]
+        notify_mtype_items = [
+            {"title": "插件 (Plugin)", "value": "Plugin"},
+            {"title": "整理入库 (Organize)", "value": "Organize"},
+            {"title": "媒体服务器 (MediaServer)", "value": "MediaServer"},
+            {"title": "资源下载 (Download)", "value": "Download"},
+            {"title": "手动处理 (Manual)", "value": "Manual"},
+            {"title": "其它 (Other)", "value": "Other"},
+        ]
         advanced_placeholder = (
             "# 仅在各分区不在同一根目录下时使用，普通用户留空即可\n"
-            "# 格式：云端下载目录|云端入箱目录|本地入箱目录|本地成品库目录|Emby目录前缀|区域(JP/EN/CN/GENERIC)"
+            "# 格式：云端下载目录|云端待刮削目录|本地待刮削目录|本地成品库目录|Emby目录前缀|区域(JP/EN/CN/GENERIC)"
         )
         active_zones_text = (
             f"当前已生效 {len(self._rules)} 个分区："
@@ -573,14 +713,52 @@ class CloudAdultStrm(_PluginBase):
             {
                 "component": "VForm",
                 "content": [
-                    # 顶部全局开关栏
+                    # 顶部全局开关栏（清爽 2 列，一次性手动触发收纳至各自功能页签内）
                     {
                         "component": "VRow",
                         "content": [
-                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]},
-                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "发送消息通知"}}]},
-                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_organize_now", "label": "保存后立即整理一次"}}]},
-                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_inspect_now", "label": "保存后立即巡检/建索引"}}]},
+                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}}]},
+                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [{"component": "VSwitch", "props": {"model": "notify", "label": "发送消息通知"}}]},
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "props": {"class": "mt-0 mb-1"},
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "notify_channel",
+                                            "label": "指定推送渠道（可选）",
+                                            "items": notify_channel_items,
+                                            "density": "compact",
+                                            "hint": "留空跟随 MP 全局设置；指定后仅向该渠道发送本插件通知，不影响其他插件",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "notify_mtype",
+                                            "label": "通知消息类型",
+                                            "items": notify_mtype_items,
+                                            "density": "compact",
+                                            "hint": "需在目标渠道的 MP 通知开关中勾选对应类型（如企微勾了「整理入库」则选 Organize）",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
                         ],
                     },
                     # 通俗功能分页签
@@ -794,7 +972,7 @@ class CloudAdultStrm(_PluginBase):
                                     },
                                 ],
                             },
-                            # ── Tab 2: 云端整理入箱 ──
+                            # ── Tab 2: 云端清洗转移 ──
                             {
                                 "component": "VWindowItem",
                                 "props": {"value": "organize", "class": "pt-4 px-1"},
@@ -823,9 +1001,10 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_enabled", "label": "开启定时云端清洗转移"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "organize_dry_run", "label": "演练模式（只出报告，不真搬删）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "清洗转移周期", "placeholder": "0 16 * * *"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "organize_enabled", "label": "开启定时云端清洗转移"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "organize_dry_run", "label": "演练模式（只出报告，不真搬删）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_organize_now", "label": "立即运行一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "清洗转移周期", "placeholder": "0 16 * * *"}}]},
                                         ],
                                     },
                                     {
@@ -911,9 +1090,10 @@ class CloudAdultStrm(_PluginBase):
                                     {
                                         "component": "VRow",
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "inspect_enabled", "label": "开启定时健康巡检"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "inspect_only_on_issue", "label": "仅发现异常时发送通知"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VCronField", "props": {"model": "inspect_cron", "label": "巡检执行周期", "placeholder": "0 15 * * *"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "inspect_enabled", "label": "开启定时健康巡检"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "inspect_only_on_issue", "label": "仅发现异常时发送通知"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_inspect_now", "label": "立即巡检一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "inspect_cron", "label": "巡检执行周期", "placeholder": "0 15 * * *"}}]},
                                         ],
                                     },
                                     {
@@ -943,7 +1123,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "联动 AVdb 自动扫描 JP 成品库中的有码老片与早期老破解片，按批次推送 LTX 新破解版下载至云端暂存目录；确认新版入库且 NFO 完好后再安全清理老版（先立后破）。",
+                                                            "text": "联动 AVdb 自动扫描 JP 成品库中的有码老片与早期老破解片，按批次推送 LTX 新破解版下载并在 +2 分钟 / +10 分钟自动接力清洗转移；新版入库后秒级验收并清理老版（先立后破）。",
                                                         },
                                                     }
                                                 ],
@@ -955,7 +1135,7 @@ class CloudAdultStrm(_PluginBase):
                                         "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_enabled", "label": "开启定时 LTX 洗版"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "ltx_dry_run", "label": "演练模式（不真推不真删）"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "保存后立即扫描一次"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_ltx_now", "label": "立即洗版一次"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "ltx_cron", "label": "洗版扫描周期", "placeholder": "30 15 * * *"}}]},
                                         ],
                                     },
@@ -1009,6 +1189,8 @@ class CloudAdultStrm(_PluginBase):
             "_tabs": "base",
             "enabled": False,
             "notify": True,
+            "notify_channel": "",
+            "notify_mtype": "Plugin",
             "webdav_url": "http://127.0.0.1:19798/dav",
             "webdav_user": "",
             "webdav_pass": "",
@@ -1078,10 +1260,10 @@ class CloudAdultStrm(_PluginBase):
                     {
                         "component": "tr",
                         "content": [
-                            {"component": "td", "text": str(z.get("zone", ""))},
-                            {"component": "td", "text": f"{z.get('inbox_total', 0)} (未硬链 {z.get('inbox_unlinked', 0)})"},
-                            {"component": "td", "text": str(z.get("lib_total", 0))},
-                            {"component": "td", "text": f"缺NFO {z.get('missing_nfo', 0)} / 坏XML {z.get('bad_xml', 0)} / 缺图 {z.get('missing_poster', 0)}"},
+                            {"component": "td", "text": self._short_zone_name(z.get("zone", ""))},
+                            {"component": "td", "text": f"{z.get('lib_total', 0)} 部"},
+                            {"component": "td", "text": f"{z.get('inbox_total', 0)}（漏刮 {z.get('inbox_unlinked', 0)}）"},
+                            {"component": "td", "text": self._format_health_issue_summary(z)},
                         ],
                     }
                 )
@@ -1098,7 +1280,7 @@ class CloudAdultStrm(_PluginBase):
                                     "props": {
                                         "type": "warning" if health.get("total_issues", 0) > 0 else "success",
                                         "variant": "tonal",
-                                        "text": f"最新巡检：{health.get('checked_at', '-')} | 硬链索引：{health.get('indexed_links', 0)} 条 | 异常项：{health.get('total_issues', 0)}",
+                                        "text": f"最新巡检：{health.get('checked_at', '-')} ｜ 硬链索引：{health.get('indexed_links', 0)} 部 ｜ 异常项：{health.get('total_issues', 0)}",
                                     },
                                 },
                                 {
@@ -1112,8 +1294,8 @@ class CloudAdultStrm(_PluginBase):
                                                     "component": "tr",
                                                     "content": [
                                                         {"component": "th", "text": "分区"},
-                                                        {"component": "th", "text": "待刮削 STRM"},
-                                                        {"component": "th", "text": "成品库 STRM"},
+                                                        {"component": "th", "text": "已入库"},
+                                                        {"component": "th", "text": "硬链"},
                                                         {"component": "th", "text": "元数据状态"},
                                                     ],
                                                 }
@@ -1152,7 +1334,7 @@ class CloudAdultStrm(_PluginBase):
             "Dry-run mode: would delete cloud file & inbox .strm": "演练模式：已精准匹配 115 源文件与本地 STRM（未执行真实删除）",
             "Library .strm still exists after cooldown": "冷却结束后成品库 STRM 仍存在，已跳过",
             "Recent NGi wash detected": "检测到近期洗版回收记录，已自动避让",
-            "Not a hardlinked inbox item (likely legacy library)": "未命中入箱硬链索引（老库直存片源），安全跳过",
+            "Not a hardlinked inbox item (likely legacy library)": "未命中硬链索引（老库直存片源），安全跳过",
             "Inbox .strm already absent": "本地原 STRM 文件已不存在",
             "Resolved cloud path outside cloud_inbox": "解析出的 115 路径超出管理目录范围，已安全拦截",
             "WebDAV client not configured": "未配置 CD2 WebDAV 连接信息",
@@ -1342,7 +1524,7 @@ class CloudAdultStrm(_PluginBase):
                 )
             ltx_summary_text = (
                 f"LTX 破解洗版：{last_ltx.get('time', '-')}（{'演练' if last_ltx.get('dry_run', True) else '正式'}）"
-                f" | 待推 {ltx_counts.get('CANDIDATE', 0)} / 已推待入库 {ltx_counts.get('SUBMITTED', 0)}"
+                f" | 待推 {ltx_counts.get('CANDIDATE', 0)} / 已推送 {ltx_counts.get('SUBMITTED', 0)}"
                 f" / 已完成 {ltx_counts.get('COMPLETED', 0)} / 复核 {ltx_counts.get('REVIEW', 0)}"
             )
             sections.append(
@@ -1385,11 +1567,12 @@ class CloudAdultStrm(_PluginBase):
             return [
                 {
                     "component": "div",
-                    "text": "暂无运行数据，请先配置分区规则并保存（可勾选「保存后立即巡检/建索引」初始化）。",
+                    "text": "暂无运行数据，请先配置分区规则并保存（可在「媒体库健康巡检」页签勾选「立即巡检一次」初始化）。",
                     "props": {"class": "text-center pa-4"},
                 }
             ]
         return sections
 
     def stop_service(self) -> None:
-        pass
+        if self._post_ltx_stop_event is not None:
+            self._post_ltx_stop_event.set()
