@@ -508,7 +508,7 @@ class LtxUpgrader:
                             cleaned_parts.append("老115源文件")
                     try:
                         os.unlink(inbox_p)
-                        cleaned_parts.append("老待刮削STRM")
+                        cleaned_parts.append("老硬链STRM")
                     except OSError:
                         pass
                 self.index.remove_by_library_path(str(old_lib))

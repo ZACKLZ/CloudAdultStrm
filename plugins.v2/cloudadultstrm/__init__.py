@@ -55,7 +55,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/CloudAdultStrm/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.2"
+    plugin_version = "2.1.3"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1037,7 +1037,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "warning",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "在 Emby / Jellyfin 看完片直接点删除后，自动精准删除对应的 115 源文件与本地待刮削 STRM。内置 4 重防误删护栏：路径白名单 + 冷却洗版避让 + 硬链数=1 校验 + 批量删除自动熔断。",
+                                                            "text": "在 Emby / Jellyfin 看完片直接点删除后，自动精准删除对应的 115 源文件与本地硬链 STRM。内置 4 重防误删护栏：路径白名单 + 冷却洗版避让 + 硬链数=1 校验 + 批量删除自动熔断。",
                                                         },
                                                     }
                                                 ],
@@ -1081,7 +1081,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "定时只读核对「待刮削 STRM ↔ 成品库硬链 ↔ NFO / 封面图」三端是否完整，同时刷新本地 Inode 硬链索引库（供 Emby 删片时毫秒反查 115 源文件）。",
+                                                            "text": "定时只读核对「原始 STRM ↔ 成品库硬链 ↔ NFO / 封面图」三端是否完整，同时刷新本地 Inode 硬链索引库（供 Emby 删片时毫秒反查 115 源文件）。",
                                                         },
                                                     }
                                                 ],
