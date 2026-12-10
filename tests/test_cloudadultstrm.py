@@ -790,30 +790,49 @@ class TestPluginV211Features(unittest.TestCase):
     def test_post_ltx_organize_followup_triggers_and_cancels(self):
         import threading as _threading
         import time as _time
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore
 
-        plugin = CloudAdultStrm()
-        plugin.POST_LTX_ORGANIZE_DELAYS = (0.01, 0.03)
-        plugin.init_plugin({"enabled": True, "organize_enabled": True})
-        calls = []
-        done = _threading.Event()
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = CloudAdultStrm()
+            plugin.POST_LTX_ORGANIZE_DELAYS = (0.01, 0.03, 0.05)
+            plugin.init_plugin({"enabled": True, "organize_enabled": True})
+            plugin._ltx_store = LtxUpgradeStore(Path(tmp) / "ltx_test.db")
+            plugin._ltx_store.upsert(
+                code="ABC-999", zone_name="JP:JP", reason="censored",
+                status="SUBMITTED", old_library_path="/tmp/ABC-999.strm", detail="test",
+            )
 
-        def _fake_org():
-            calls.append(_time.monotonic())
-            if len(calls) >= 2:
-                done.set()
+            calls = []
+            done = _threading.Event()
 
-        plugin.run_organize_task = _fake_org
-        plugin._schedule_post_ltx_organize(1)
-        self.assertTrue(done.wait(timeout=2.0))
-        self.assertEqual(len(calls), 2)
+            def _fake_org():
+                calls.append(_time.monotonic())
+                # Complete queue on 2nd run -> 3rd tick MUST exit early!
+                if len(calls) == 2:
+                    plugin._ltx_store.upsert(
+                        code="ABC-999", zone_name="JP:JP", reason="censored",
+                        status="COMPLETED", old_library_path="/tmp/ABC-999.strm", detail="done",
+                    )
+                    done.set()
 
-        # Cancellation via stop_service prevents further executions
-        calls.clear()
-        plugin.POST_LTX_ORGANIZE_DELAYS = (0.2, 0.4)
-        plugin._schedule_post_ltx_organize(1)
-        plugin.stop_service()
-        _time.sleep(0.35)
-        self.assertEqual(len(calls), 0)
+            plugin.run_organize_task = _fake_org
+            plugin._schedule_post_ltx_organize(1)
+            self.assertTrue(done.wait(timeout=2.0))
+            _time.sleep(0.15)
+            # Ran tick 1 & tick 2, then skipped tick 3 automatically because SUBMITTED==0!
+            self.assertEqual(len(calls), 2)
+
+            # Cancellation via stop_service prevents further executions
+            calls.clear()
+            plugin._ltx_store.upsert(
+                code="ABC-999", zone_name="JP:JP", reason="censored",
+                status="SUBMITTED", old_library_path="/tmp/ABC-999.strm", detail="test2",
+            )
+            plugin.POST_LTX_ORGANIZE_DELAYS = (0.2, 0.4)
+            plugin._schedule_post_ltx_organize(1)
+            plugin.stop_service()
+            _time.sleep(0.35)
+            self.assertEqual(len(calls), 0)
 
 
     def test_v212_safe_empty_dir_cleanup_and_guards(self):

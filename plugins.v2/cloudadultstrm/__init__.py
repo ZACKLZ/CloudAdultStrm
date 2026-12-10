@@ -55,15 +55,15 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/CloudAdultStrm/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.3"
+    plugin_version = "2.1.4"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
     plugin_order = 25
     auth_level = 1
 
-    # Post-LTX follow-up organize schedule (seconds after LTX submit)
-    POST_LTX_ORGANIZE_DELAYS: Tuple[float, ...] = (120.0, 600.0)
+    # Post-LTX adaptive backoff organize schedule (seconds after LTX submit: +2m/+10m/+30m/+60m/+120m)
+    POST_LTX_ORGANIZE_DELAYS: Tuple[float, ...] = (120.0, 600.0, 1800.0, 3600.0, 7200.0)
 
     # Runtime state
     _enabled: bool = False
@@ -79,7 +79,7 @@ class CloudAdultStrm(_PluginBase):
     # Module 1: Cloud Organizer
     _organize_enabled: bool = False
     _organize_dry_run: bool = True
-    _organize_cron: str = "0 16 * * *"
+    _organize_cron: str = "0 */4 * * *"
     _small_ad_mb: int = 40
     _extra_keep_tokens: str = ""
     _extra_junk_keywords: str = ""
@@ -148,7 +148,7 @@ class CloudAdultStrm(_PluginBase):
         # Module 1
         self._organize_enabled = bool(config.get("organize_enabled", False))
         self._organize_dry_run = bool(config.get("organize_dry_run", True))
-        self._organize_cron = (config.get("organize_cron") or "0 16 * * *").strip()
+        self._organize_cron = (config.get("organize_cron") or "0 */4 * * *").strip()
         self._small_ad_mb = int(config.get("small_ad_mb") or 40)
         self._extra_keep_tokens = config.get("extra_keep_tokens") or ""
         self._extra_junk_keywords = config.get("extra_junk_keywords") or ""
@@ -569,8 +569,19 @@ class CloudAdultStrm(_PluginBase):
             )
         return services
 
-    def _schedule_post_ltx_organize(self, submitted_count: int) -> None:
-        """Schedule delayed cloud organize runs after LTX submissions so 115 downloads get moved promptly."""
+    def _has_pending_ltx_submissions(self) -> bool:
+        """Return True if any LTX upgrade item is still waiting in SUBMITTED state."""
+        if self._ltx_store is None:
+            return True
+        counts = self._ltx_store.summary_counts()
+        return int(counts.get("SUBMITTED", 0) or 0) > 0
+
+    def _schedule_post_ltx_organize(self, submitted_count: int, check_queue: bool = True) -> None:
+        """Schedule adaptive-backoff cloud organize runs after LTX submissions.
+
+        Runs at +2m / +10m / +30m / +60m / +120m (configurable via POST_LTX_ORGANIZE_DELAYS)
+        and stops early as soon as all SUBMITTED items in ltx_upgrade.db have completed.
+        """
         if submitted_count <= 0 or not self._organize_enabled:
             return
         if self._post_ltx_stop_event is not None:
@@ -588,6 +599,11 @@ class CloudAdultStrm(_PluginBase):
                     return
                 if not self._enabled or not self._organize_enabled:
                     return
+                if check_queue and not self._has_pending_ltx_submissions():
+                    logger.info(
+                        f"[CloudAdultStrm] LTX 待入库队列已清零，提前结束第 {idx}/{len(delays)} 次及后续接力转移"
+                    )
+                    return
                 logger.info(
                     f"[CloudAdultStrm] LTX 洗版推送后自动触发第 {idx}/{len(delays)} 次云端清洗转移"
                     f"（+{int(round(total_sec / 60.0))} 分钟）"
@@ -600,7 +616,7 @@ class CloudAdultStrm(_PluginBase):
         threading.Thread(target=_worker, name="CloudAdultStrm-PostLtxOrganize", daemon=True).start()
         mins_desc = " / ".join(f"+{int(round(d / 60.0))}分钟" for d in delays)
         logger.info(
-            f"[CloudAdultStrm] 已预约 LTX 洗版后自动清洗转移（本次推送 {submitted_count} 部，将在 {mins_desc} 自动搬运）"
+            f"[CloudAdultStrm] 已预约 LTX 智能退避接力转移（本次推送 {submitted_count} 部，档位 {mins_desc}，洗完自动提前收工）"
         )
 
     def run_ltx_upgrade_task(self) -> Optional[dict]:
@@ -665,8 +681,8 @@ class CloudAdultStrm(_PluginBase):
                     f"异常：{report.errors} 条",
                 ]
                 if scheduled_followup:
-                    mins_desc = " / ".join(f"+{int(round(d / 60.0))} 分钟" for d in self.POST_LTX_ORGANIZE_DELAYS)
-                    notify_lines.append(f"后续接力：已预约 {mins_desc} 自动清洗转移")
+                    mins_desc = " / ".join(f"+{int(round(d / 60.0))}m" for d in self.POST_LTX_ORGANIZE_DELAYS)
+                    notify_lines.append(f"智能接力：{mins_desc} 自动搬运（洗完提前收工）")
                 self._send_notify(
                     f"115成人STRM管家 · LTX 破解洗版报告{mode}",
                     "\n".join(notify_lines),
@@ -1005,7 +1021,7 @@ class CloudAdultStrm(_PluginBase):
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "organize_enabled", "label": "开启定时云端清洗转移"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "organize_dry_run", "label": "演练模式（只出报告，不真搬删）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_organize_now", "label": "立即运行一次"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "清洗转移周期", "placeholder": "0 16 * * *"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "organize_cron", "label": "清洗转移周期", "placeholder": "0 */4 * * *"}}]},
                                         ],
                                     },
                                     {
@@ -1124,7 +1140,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "联动 AVdb 自动扫描 JP 成品库中的有码老片与早期老破解片，按批次推送 LTX 新破解版下载并在 +2 分钟 / +10 分钟自动接力清洗转移；新版入库后秒级验收并清理老版（先立后破）。",
+                                                            "text": "联动 AVdb 自动扫描 JP 成品库中的有码老片与早期老破解片，按批次推送 LTX 新破解版下载并在 +2/+10/+30/+60/+120 分钟智能退避接力清洗转移（全部洗完自动收工）；新版入库后秒级验收并清理老版（先立后破）。",
                                                         },
                                                     }
                                                 ],
@@ -1205,7 +1221,7 @@ class CloudAdultStrm(_PluginBase):
             "zone_rules": "",
             "organize_enabled": False,
             "organize_dry_run": True,
-            "organize_cron": "0 16 * * *",
+            "organize_cron": "0 */4 * * *",
             "small_ad_mb": 40,
             "extra_keep_tokens": "",
             "extra_junk_keywords": DEFAULT_EXTRA_JUNK_KEYWORDS,
