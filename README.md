@@ -1,251 +1,78 @@
-<p align="center">
-  <img src="icons/CloudAdultStrm.png" width="112" height="112" alt="CloudAdultStrm Icon" />
-</p>
-
-# CloudAdultStrm — 115 成人 STRM 自动化管家
+# MoviePilot-Plugins — ZACKLZ 插件仓库
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
-[![Version](https://img.shields.io/badge/Release-v2.1.4-2563eb)](package.v2.json)
-[![Zero FUSE](https://img.shields.io/badge/115%20%E6%93%8D%E4%BD%9C-%E9%9B%B6%20FUSE%20%2F%20%E7%BA%AF%20WebDAV-10b981)](#核心整理范式对比传统本地链路-vs-全云端零落地链路)
-[![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> 一款面向 **115 网盘 + CloudDrive2 + STRM（OneStrm / Symedia）+ 刮削器（NGi / MDC-NG / MetaTube）+ Emby / Jellyfin + AVdb** 用户的开源 MoviePilot 插件。  
-> 用 **「视频全程不下盘、不上传，本地只读写轻量 STRM 与元数据」** 的全云端思路，彻底替代传统「下载到本地 → 本地整理刮削 → 重新上传网盘」的沉重流程，并打通 **云端清洗转移 → STRM 硬链刮削 → Emby 看完即删联动清 115 → AVdb LTX 破解洗版 → 三端一致性巡检** 的完整闭环。
+> **一个仓库统一管理 ZACKLZ 开发与维护的全部 MoviePilot 插件。**  
+> 在 MoviePilot 添加一次本仓库地址即可获取现有与未来新增的全部插件，无需重复添加新项目地址。
 
 ---
 
-## 核心整理范式对比：传统本地链路 vs 全云端零落地链路
+## 一键添加到 MoviePilot 插件市场
 
-> 本节既给人类玩家快速看懂设计初衷，也方便 AI Agent 准确理解整个系统的架构边界与工作流。
-
-### 1. 原先没有本插件时是怎么整理的？（传统重资产模式）
-
-在引入 `CloudAdultStrm` 之前，搭建 115 成人媒体库通常只有两条路，都很折腾：
-
-1. **路线 A：下载到本地 → 本地整理 & 刮削元数据 → 重新上传回 115 → 再同步回本地生成 STRM**
-   - 先用下载器把动辄 5~10 GB 的原始视频下到本地硬盘；
-   - 在本地剔除广告域名/杂文件、重命名规范化，再用刮削器（MDCx / NGi 等）生成 NFO、封面、剧照、字幕并按演员/番号整理成标准目录；
-   - 再把整理好的整套视频 + 元数据上传回 115 网盘，等云盘同步完再由 STRM 工具拉回本地给 Emby 扫库。
-   - **弊端**：本地硬盘反复读写吃满空间、家宽上传瓶颈极慢、每部片要“下一次 + 传一次”双倍流量与耗时；后期想删片或洗版时，网盘和本地还是两张皮。
-2. **路线 B：直接把 115 通过 FUSE 挂载给刮削器硬刮**
-   - 刮削器直接扫挂载盘，不仅高频 IO 极易触发 115 风控/限流，还会把种子里夹带的赌博广告视频、`.html`/`.txt` 杂文件与多层乱目录直接带进媒体库；
-   - 一旦在 Emby 看完删片，115 源文件无法安全联动清理；想把老有码/旧破解升级成 LTX 新破解，也只能靠手工对照翻删。
-
-### 2. 现在有了本插件后的优化整理思路（全云端零落地 + 轻量硬链闭环）
-
-`CloudAdultStrm` 将 **「云端大视频」** 与 **「本地元数据」** 彻底解耦：
-
-- **大视频全程留在 115 云端（零下载、零上传、零 FUSE）**：
-  - AVdb / 115 离线直接落盘在 115 云端下载目录（`cloud_staging`）；
-  - 本插件仅通过 **CD2 WebDAV 协议** 在云端完成「番号/片名提纯 → 广告与杂文件清理 → `MOVE` 秒移平铺到云端待刮削目录（`cloud_inbox`）→ 清理搬空后的空壳子目录」——全程不读取视频流、不占本地磁盘、不耗上行带宽。
-- **元数据与刮削全部留在 NAS 本地磁盘（极速、安全、免风控）**：
-  - OneStrm / Symedia 只监听干净的 `cloud_inbox`，为每个云端视频生成一个几百字节的本地 `.strm` 文件（`local_inbox`）；
-  - 本地刮削器（如 NGi / MDC-NG）只对本地 `.strm` 做 **硬链接（Hardlink）** 输出到成品媒体库目录（`local_library`），并把 NFO、高清封面、剧照、字幕全部保存在本地 SSD/HDD，**完全不需要把元数据上传回 115**，也不会穿透 115 触发风控。
-- **SQLite Inode 硬链索引打通反向闭环**：
-  - 无论刮削器把成品库 `.strm` 重命名成什么样子（如 `ABC-123-UC.strm` → `ABC-123-LTX破解-C.strm`），它与 `local_inbox` 里的原 `.strm` 共享同一个底层 **Inode**；
-  - Emby 看完点删除后，插件借由 Inode 索引 + 4 重安全护栏毫秒级反查出精准的 115 源文件并单文件删除，同时清理本地硬链 STRM。
-- **LTX 破解洗版「事件接力 + 智能退避」闭环**：
-  - 定时扫描 JP 成品库筛选可升级老片 → 自动推 AVdb 离线至 `cloud_staging` → 启动 **队列感知智能退避接力**（`+2m / +10m / +30m / +60m / +120m`，全部洗完自动提前收工，外加每 4 小时定时兜底）→ 搬运入库后刮削器替换旧 STRM → Emby 删旧事件秒级触发 `HANDED_OFF_TO_LTX` 验收新版并安全清理老版 115 源文件（先立后破）。
-
-| 维度 | 原先（下载本地 → 整理刮削 → 再上传） | 现在（CloudAdultStrm 全云端零落地） |
-|---|---|---|
-| **视频落地与上传** | 每部 5~10 GB 先下到本地、整理完再上传回 115 | **零落地、零上传**：115 离线直达云端，WebDAV 秒级改名移位 |
-| **元数据（NFO / 海报 / 剧照）** | 随视频来回搬运或上传到网盘，加载慢且易丢 | **全部留在本地磁盘**：刮削器仅硬链 KB 级 `.strm`，秒刮秒展 |
-| **115 风控风险** | FUSE 挂载扫库/读取媒体信息易触发限流封控 | **零 FUSE、不读视频流**：纯 WebDAV 元操作（PROPFIND/MOVE/DELETE） |
-| **广告杂文件与空目录** | 手工删或带进刮削库污染海报墙 | **自动清洗 + 200MB 正片保护盾 + 4 锁空壳子目录清理** |
-| **看完删片清理网盘** | 删 Emby 不删 115，网盘越积越大 | **Webhook + Inode 反查 + 4 重防误删护栏**，自动单删 115 与硬链 STRM |
-| **老片升级 LTX 破解洗版** | 手动找源、手动下、手动删旧 | **全自动先立后破**：推送 → 智能退避搬运 → 删旧事件秒级验收清老 |
-
----
-
-## 前后架构流程图
-
-```mermaid
-flowchart TB
-    subgraph OLD["❌ 原先的传统重资产流程"]
-        direction LR
-        O1["磁力/离线下载到本地盘<br/>(占空间、耗带宽)"] --> O2["本地清洗改名 + 刮削元数据<br/>(NFO/封面/目录)"]
-        O2 --> O3["重新上传视频+元数据回 115<br/>(慢、受上行限制)"]
-        O3 --> O4["STRM 工具再拉回本地进 Emby<br/>(删片/洗版全靠手工)"]
-    end
-
-    subgraph NEW["✅ 现在的 CloudAdultStrm 全云端零落地闭环"]
-        direction LR
-        A["115 云端下载目录<br/>(AVdb / 离线直落)"] -->|"① 云端清洗转移<br/>CD2 WebDAV 秒移 + 清杂 + 清空壳"| B["115 云端待刮削目录<br/>(纯平铺干净视频)"]
-        B -->|"OneStrm / Symedia<br/>只生成 KB 级 STRM"| C["本地原始 STRM 目录<br/>(不动原文件)"]
-        C -->|"NGi / 刮削器<br/>硬链输出 + 本地写 NFO/封面"| D["本地成品媒体库<br/>(STRM + 本地元数据)"]
-        D -->|"Emby / Jellyfin 播放"| E["看完在 Emby 删除"]
-        E -->|"library.deleted Webhook"| F["② Emby 删片清 115<br/>(4重护栏 + Inode 反查)"]
-        F -->|"校验通过 → 单删 115 源文件"| B
-        F -->|"同步清理本地硬链 STRM"| C
-        D -.->|"③ LTX 破解洗版<br/>推 AVdb + 智能退避接力"| A
-        E -.->|"洗版换新事件秒级接力<br/>先立后破清理老版"| B
-        C -.->|"④ 定时只读巡检 + 刷新索引"| G["健康巡检与审计看板"]
-        D -.-> G
-    end
-```
-
----
-
-## 给 AI Agent / 自动化运维的架构速览
-
-如果你是接管运维的 AI Agent，请先把握以下核心设计不变量（Invariants）：
-
-1. **三轨删片零冲突分工**：
-   - **115 新硬链入库片源**（经 `local_inbox` 硬链到 `local_library`）→ 由本插件凭 SQLite Inode 索引联动删除 115 源文件与本地硬链 STRM；
-   - **115 老库直存片源**（不在 `local_inbox` 硬链体系内的历史片源）→ 本插件自动跳过（`SKIP_NO_INDEX`），交由 OneStrm 等原老库同步删机制处理，绝不打架；
-   - **本地实体 PT 盘片源** → 不在插件路径白名单内，自动忽略，继续交由 `RemoveLink` / `DownloaderHelper` 处理。
-2. **目录删除严格边界**：
-   - `WebDAVClient.delete_file()` 代码级硬拒绝任何目录 `DELETE`；
-   - `WebDAVClient.delete_empty_dir(path, allowed_root)` 仅允许在 `cloud_staging` 内部执行，带 4 重安全锁（严格子树边界、删前实时 `PROPFIND depth=1` 子项必须为 0、跳过 `QUARANTINE`/隐藏/边车目录、自底向上清理），绝不触碰分区根目录、`cloud_inbox` 或成品库目录。
-3. **两表分账（洗版不污染删片表）**：
-   - 当 Emby 删片命中同目录已存在新 LTX STRM 且该番号正处于 `ltx_upgrade.db` 的 `SUBMITTED` 状态时，直接事件接力至 `LtxUpgrader.complete_single_code()` 完成验收并清理老版（支持老库直存单文件清理），不再向 Emby 删片审计表写入噪音。
-4. **独立通知路由**：
-   - 支持在插件配置中独立指定 `notify_channel`（如 `Wechat` / `Feishu` / `Telegram`）和 `notify_mtype`（如 `Organize`），无需修改 MoviePilot 全局通知规则，也不影响其他插件。
-
----
-
-## 五大功能一览
-
-### 1. 连接与目录（告别复杂文本配置）
-- **单框多选分区**：下拉勾选预设分区（`JP` / `EN` / `CN` / `KR` / `VR`），或直接键入任意自定义子目录名（如 `FC2`、`动漫`）按回车生成胶囊标签。
-- **5 项独立根目录**：按数据流向逐项填写，插件自动拼出全部映射：
-  1. `115 云端下载目录`（如 `/115open/云下载/adult`）
-  2. `115 云端待刮削目录`（如 `/115open/media/adult/inbox`）
-  3. `本地待刮削 STRM 目录`（MoviePilot 容器视角）
-  4. `本地成品媒体库目录`（MoviePilot 容器视角）
-  5. `Emby / Jellyfin 媒体库目录`（可选，解决容器内外路径前缀不一致）
-- 异构目录结构可在折叠的 **「高级：额外自定义异构路径映射」** 中补充。
-- 顶部支持按本插件独立指定 **推送渠道** 与 **消息类型**；所有一次性手动触发开关均收纳在各自功能页签内，界面清爽无误触。
-
-### 2. 云端清洗转移（WebDAV 免 FUSE）
-- **分区定制清洗**：
-  - `JP`：精准提取标准番号 / `FC2-PPV` / 数字前缀番号，保留 `UC` / `U` / `C` / `LTX` / `4K` / `CD1` 等有效标签；结合父目录名、LTX 洗版队列与 AVdb 历史自动补全 `-LTX` 后缀；剔除赌博广告域名及小体积广告视频（内置 `>= 200MB` 大体积正片免误删保护盾）。
-  - `EN`：自动清洗片商日期格式、剥离中字噪声并归一为 `-C`，无英文字符的异常脏文件名自动隔离，绝不强行转移。
-  - `CN`：精准识别常见国产厂牌编号（`91CM` / `MD` / `MSD` / `TM` / `XK` / `PMC` 等）及中文片名规范化。
-  - 其他自定义分区：自动套用通用安全清洗规则。
-- **防覆盖与空目录清理**：WebDAV `MOVE` 强制带 `Overwrite: F`；正片搬走且杂文件清理后，自底向上经 4 重安全锁自动清理下载目录内的空壳子目录。
-- **默认周期**：推荐每 4 小时一次（`0 */4 * * *`），空目录时仅 3 次轻量 WebDAV 查询（耗时 <1 秒）。
-
-### 3. Emby / Jellyfin 删片清 115
-- 直接复用 MoviePilot 原生 Webhook 通道监听 `library.deleted` / `ItemDeleted`，无需开放额外端口。
-- 通过本地 SQLite **Inode 硬链索引**（及实时回退扫描）精准定位对应的原始 `.strm` 及其指向的 115 源文件真实路径。
-
-#### 四重删片防误删护栏
-
-| 护栏 | 防护场景 | 处理行为 |
-|---|---|---|
-| **① 路径白名单** | 误触普通影视库或其他非托管目录 | 不在配置分区内的删除事件直接静默忽略 |
-| **② 冷却 + 洗版避让** | NGi / 刮削器洗版升级或重命名 | 等待冷却秒数后复查：同目录有新 `.strm`（若命中 LTX 队列则自动事件接力验收）或存在近期洗版回收记录时，保护不删 115 |
-| **③ 硬链唯一 + 目录边界** | 同片源仍有其他硬链，或 STRM 路径越界 | 强制校验原始 `.strm` 的 `st_nlink == 1` 且解析出的云端路径严格位于 `cloud_inbox` 内；WebDAV 删前强制 `PROPFIND` 拒绝目录 |
-| **④ 滑动窗口批量熔断** | Emby 误删整个资料库 / 异常扫库风暴 | 默认 60 秒内超过 5 条删片事件立即熔断，停止所有云端删除并推送高优告警 |
-
-### 4. 媒体库健康巡检与审计看板
-- 定时只读核对每个分区的 **已入库数、硬链数、漏刮数、缺 NFO / 坏 XML / 缺封面** 状态，并同步刷新 Inode 硬链索引库。
-- 推送与看板均采用通俗人话格式（全绿显示 `全部正常`，异常项按需展开）：
-  ```text
-  时间：2026-12-10 15:00:14 ｜ 硬链索引：312 部
-  - JP：已入库 1159 部（硬链 18 / 漏刮 0）｜全部正常
-  - EN：已入库 327 部（硬链 76 / 漏刮 0）｜全部正常
-  - CN：已入库 240 部（硬链 218 / 漏刮 0）｜缺封面 46
-  ```
-
-### 5. LTX 破解洗版（AVdb 联动）
-- **双引擎识别待升级老片**：自动区分 `已是 LTX 新版`、`老旧破解版`（按 Emby `DateCreated` / NFO `<dateadded>` 入库分界线筛选）与 `有码未破解`，全站检索 LTX 资源（优先中文字幕）并按历史去重限流推送。
-- **队列感知智能退避接力（v2.1.4）**：推送下载后自动预约 **`+2m / +10m / +30m / +60m / +120m`** 清洗转移接力，兼顾秒离快片与多部慢速离线大片；每轮触发前检查洗版队列，**一旦全部完成即自动提前收工**，零空转；超长尾由每 4 小时定时兜底。
-- **事件接力 + 先立后破**：新版入库后由 Emby 删旧事件秒级触发验收（要求新版 `.strm` 与有效 NFO 均就绪），确认无误后再精准清理老版成品、老硬链 STRM 及老 115 源文件（含老库直存单文件）。
-
----
-
-## 安装方式
-
-### 方式一：通过 MoviePilot 插件市场安装（推荐）
-1. 在 MoviePilot **「设定 → 插件市场」** 中添加本仓库地址：
-   ```text
-   https://github.com/ZACKLZ/CloudAdultStrm
-   ```
-2. 在插件市场搜索 **「115成人STRM管家」** 点击安装即可。
-
-### 方式二：通过 MoviePilot v3 本地插件仓库安装
-1. 将本仓库放到 MoviePilot 配置目录下（例如 `/config/local_plugin_repo`）。
-2. 在 `docker-compose.yaml` 中添加环境变量 `PLUGIN_LOCAL_REPO_PATHS=/config/local_plugin_repo` 后重建容器，即可在插件市场安装本地版。
-
----
-
-## 全链路配置指南与避坑清单
-
-> 以下每一条都是 115 + STRM 成人片库长期运行总结出的关键细节，**强烈建议首次部署前完整对照一遍**。
-
-### 1. 目录结构规划（同盘硬链铁律）
+在 MoviePilot **「设定 → 插件市场」** 中添加以下仓库地址即可（后续新增插件直接刷新市场可见）：
 
 ```text
-115 网盘侧（通过 CD2 WebDAV 访问）：
-├── /115open/云下载/adult/{JP,EN,CN}           # ① 云端下载目录：AVdb/115 离线下载落点（含广告杂文件）
-└── /115open/media/adult/inbox/{JP,EN,CN}      # ② 云端待刮削目录：插件清洗后纯平铺视频（供 OneStrm 扫描）
-
-NAS 本地侧（MoviePilot 与刮削器容器挂载）：
-├── /strm/adult/inbox/{JP,EN,CN}               # ③ 本地原始 STRM：OneStrm 生成的原版 STRM（只读不动！）
-└── /strm/adult/{JP,EN,CN}                     # ④ 本地成品媒体库：刮削器硬链输出（STRM + 本地 NFO/封面）
-
-Emby / Jellyfin 容器侧：
-└── /115media/adult/{JP,EN,CN}                 # ⑤ 媒体服务器目录：仅挂载 ④ 成品库，路径不同时填此处映射
+https://github.com/ZACKLZ/MoviePilot-Plugins/
 ```
 
-- **硬链同盘铁律**：`③ 本地原始 STRM` 与 `④ 本地成品媒体库` **必须位于同一个挂载卷 / 同一块磁盘分区**，否则无法创建硬链接，Inode 索引将无法关联。
-- **下载隔离**：下载任务统一推送到 `① 云端下载目录`，不要直接下进 `② 云端待刮削目录`，让插件先清洗改名后再移入。
+---
 
-### 2. 刮削器（NGi / MDC-NG / MetaTube）硬链刮削规范（核心！）
-- **必须使用「硬链接（Hardlink）」模式**：输入设为 `③ 本地原始 STRM`，输出设为 `④ 本地成品媒体库`；**严禁使用移动/剪切/原位重命名**。
-- **好处**：原 `.strm` 不动，OneStrm 不会反复重建触发死循环；成品与原 `.strm` 共享 Inode，改名后依然 100% 精准反查 115；删片前可校验 `st_nlink == 1` 防误删。
-- **与 `RemoveLink` 共存**：本地实体 PT 目录继续由 `RemoveLink` 管理，**请勿将 115 STRM 目录加入 `RemoveLink`**，避免与本插件或洗版流程冲突。
+## 插件清单
 
-### 3. OneStrm / Symedia 防误删关键设置
-- **同步路径精准收窄**：OneStrm 的 `path115` 应精确指向待刮削目录（如 `/media/adult/inbox`），**切勿把整个成品库目录划入全量同步删除范围**，否则定时对账会把硬链生成的成品 STRM 与 NFO 当作“远端缺失”误删。
-- **关闭清理本地元数据**：建议关闭 `sync_delete_downloaded_metadata`，保护本地刮削生成的 NFO 与封面图。
-
-### 4. Emby / Jellyfin 媒体库与 Webhook 设置
-- **媒体库只挂成品库**：Emby 只添加 `④ 本地成品媒体库`，不要添加 `③ 本地原始 STRM`。
-- **配置 Webhook**：在 Emby / Jellyfin 添加指向 MoviePilot 的 Webhook：
-  ```text
-  http://<MoviePilot地址>:<API端口>/api/v1/webhook?token=<API_TOKEN>
-  ```
-  勾选 **`library.deleted`（媒体库项目删除）**。
-
-### 5. 三步安全上线流程
-1. **演练建索引**：首次配置好 5 个根目录后保持演练模式，到「媒体库健康巡检」勾选 `立即巡检一次`、到「云端清洗转移」勾选 `立即运行一次`，打开插件详情看板核对各分区统计。
-2. **演练验证删片**：在 Emby 删 1 部新硬链入库的测试片，确认收到演练命中通知且拟删 115 路径 100% 精准。
-3. **切正式运行**：关闭演练开关即可全自动托管（如有旧宿主机 crontab / 1Panel 定时整理脚本，此时可安全停用删除）。
+| 图标 | 插件名称 | 插件 ID | 当前版本 | 核心能力 | 详细文档 |
+|---|---|---|---|---|---|
+| <img src="icons/CloudAdultStrm.png" width="40" height="40" alt="CloudAdultStrm" /> | **115成人STRM管家** | `CloudAdultStrm` | `v2.1.5` | 免 FUSE 纯 WebDAV 云端清洗转移 + 空目录清理、Emby/Jellyfin 删片 4 重护栏联动清 115、AVdb LTX 破解洗版（智能退避接力 + 事件验收先立后破）、三端一致性巡检、独立渠道定向通知 | [查看完整文档 →](plugins.v2/cloudadultstrm/README.md) |
 
 ---
 
-## 常见问题 FAQ
+## 核心代表插件：`CloudAdultStrm`（115 成人 STRM 自动化管家）
 
-- **Q：我在 Emby 删了一部早期老片，看板显示「未删115·老库片源」，正常吗？**  
-  A：完全正常。本插件只对经由硬链体系入库的片源执行云端删片；早期直存老库片源会自动避让，留给你原有的 OneStrm 等老库联动删机制处理，避免两边打架或误删。
-- **Q：下载遇到新的广告视频/杂文件怎么屏蔽？**  
-  A：在「云端清洗转移 → 屏蔽的广告关键词」追加关键词（逗号分隔）即可；内置 `>= 200MB` 正片保护盾，绝不误删正片。
-- **Q：如何只让本插件走企业微信/飞书，不改 MoviePilot 全局通知？**  
-  A：在插件顶部选择 **指定推送渠道**（如 `企业微信 (Wechat)`）和 **通知消息类型**（选该渠道在 MP 通知设置里已勾选的类型，如 `整理入库 (Organize)`）即可，不影响任何其他插件。
+> 完整配置指南、避坑清单与 AI Agent 架构速览请见 👉 **[plugins.v2/cloudadultstrm/README.md](plugins.v2/cloudadultstrm/README.md)**
+
+### 为什么做它？（原先的传统整理方式 vs 现在的优化思路）
+
+- **❌ 原先没有本插件时（传统重资产链路）**：  
+  需要先将 5~10 GB 视频**下载到本地硬盘** → 在本地清洗广告、改名并**刮削元数据（NFO / 封面 / 剧照）** → 再把整套视频和元数据**重新上传回 115 网盘** → 最后再同步生成 STRM 进 Emby。不仅反复吃满本地空间和家宽上行带宽，用 FUSE 挂载直刮还极易触发 115 风控；后期在 Emby 看完删片或升级洗版更是全靠手工。
+- **✅ 现在的优化思路（全云端零落地 + 本地轻量硬链闭环）**：  
+  将 **「云端大视频」** 与 **「本地元数据」** 彻底解耦——
+  1. **视频全程不下盘、不上传、零 FUSE**：AVdb / 115 离线直接落盘云端下载目录，插件通过 **CD2 WebDAV** 秒级提纯番号/片名、清广告杂项、移平进待刮削目录并安全清理搬空的空壳子目录；
+  2. **本地只读写 KB 级 `.strm` 与元数据**：OneStrm 生成轻量 `.strm`，刮削器（NGi / MDC-NG）以**硬链接**方式输出成品库并将 NFO / 封面 / 字幕全部留在本地磁盘，秒刮秒展免风控；
+  3. **SQLite Inode 索引打通删片与洗版闭环**：Emby 看完删片时经 4 重防误删护栏精准单删 115 源文件与本地硬链 STRM（老库直存片源自动避让，与 OneStrm / RemoveLink 三轨零冲突）；LTX 洗版推送后自动触发 **`+2m / +10m / +30m / +60m / +120m`** 队列感知智能退避搬运（洗完即停 + 4 小时兜底），新版入库后秒级验收并清理老版（先立后破）。
+
+```mermaid
+flowchart LR
+    A["115 云端下载目录<br/>(AVdb / 离线直落)"] -->|"① 纯 WebDAV 云端清洗转移<br/>(零落地 / 零上传 / 零 FUSE)"| B["115 云端待刮削目录<br/>(平铺干净视频)"]
+    B -->|"OneStrm / Symedia<br/>生成 KB 级 STRM"| C["本地原始 STRM 目录"]
+    C -->|"NGi / 刮削器<br/>硬链输出 + 本地元数据"| D["本地成品媒体库<br/>(STRM + NFO + 封面)"]
+    D -->|"Emby 看完删片"| E["② 4重护栏 + Inode 反查<br/>精准清 115 与本地硬链"]
+    E --> B
+    E --> C
+    D -.->|"③ LTX 洗版推 AVdb<br/>智能退避搬运 + 先立后破"| A
+```
 
 ---
 
-## 配套生态项目
+## 仓库目录结构（多插件标准布局）
 
-| 环节 | 推荐项目 | 项目地址 | 作用 |
-|---|---|---|---|
-| **插件宿主** | **MoviePilot** | https://github.com/jxxghp/MoviePilot | 提供 v3/v2 插件运行环境、定时调度、定向消息通知与 Emby Webhook 接收 |
-| **订阅与采集下载** | **AVdb** (`AVdb-Only`) | https://github.com/li-peifeng/AVdb-Only （[使用文档](https://docs.peifeng.li/docs/post-11/page-41)） | JavDB 订阅/演员追踪、多站采集与自动推送 115 离线下载 |
-| **元数据刮削与洗版** | **NGi** (`MDC-NGi`) | https://github.com/li-peifeng/NGi | Rust + Next.js 高速刮削器，支持本地硬链输出、NFO/封面生成与洗版升级 |
-| **网盘 WebDAV** | **CloudDrive2** | https://www.clouddrive2.com | 提供 115 WebDAV 接口（免宿主机 FUSE 挂载） |
-| **STRM 生成** | **OneStrm** / **Symedia** | 按个人偏好选用 | 监听干净的云端待刮削目录并生成本地轻量 `.strm` 文件 |
+```text
+MoviePilot-Plugins/
+├── package.v2.json                 # MoviePilot v2/v3 插件市场统一清单
+├── icons/                          # 各插件专属图标
+│   └── CloudAdultStrm.png
+├── plugins.v2/                     # 各插件源码与独立详细文档
+│   └── cloudadultstrm/
+│       ├── README.md               # CloudAdultStrm 完整说明与配置指南
+│       └── ...
+└── tests/                          # 自动化单元测试
+```
 
 ---
 
 ## 本地测试
 
 ```bash
-python3 -m unittest -v tests/test_cloudadultstrm.py
+python3 -m unittest discover -s tests -v
 ```
 
 ## License
