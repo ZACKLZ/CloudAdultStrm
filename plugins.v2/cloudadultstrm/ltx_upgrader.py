@@ -38,6 +38,110 @@ DEFAULT_OLD_CRACK_KEYWORDS = "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENS
 DEFAULT_LTX_EXCLUDE_PREFIXES = "REBD,OAE,OFJE,IDBD"
 
 NFO_DATEADDED_RE = re.compile(r"<dateadded>\s*([^<]+?)\s*</dateadded>", re.I)
+YMD_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+YEAR_4_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+XML_ACTOR_RE = re.compile(r"<actor\b[^>]*>.*?<name>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</name>", re.I | re.S)
+
+
+def _format_actor_summary(actors: List[str]) -> str:
+    deduped: List[str] = []
+    seen: Set[str] = set()
+    for a in actors:
+        name = re.sub(r"\s+", " ", str(a or "").strip())
+        if name and name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    if not deduped:
+        return "未知"
+    if len(deduped) <= 2:
+        return "、".join(deduped)
+    return f"{'、'.join(deduped[:2])} 等{len(deduped)}人"
+
+
+def _extract_ymd_or_year(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    m = YMD_RE.search(txt)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m_yr = YEAR_4_RE.search(txt)
+    return m_yr.group(1) if m_yr else ""
+
+
+def read_movie_nfo_meta(strm_path: Path, code: str = "") -> Dict[str, str]:
+    """Read actors and release date from sidecar .nfo, falling back to '{CODE} {ACTORS} {YEAR}' folder name."""
+    actors: List[str] = []
+    release_date = ""
+
+    nfo: Optional[Path] = None
+    cand = strm_path.with_suffix(".nfo")
+    if cand.is_file():
+        nfo = cand
+    elif strm_path.parent.is_dir():
+        for p in sorted(strm_path.parent.glob("*.nfo")):
+            if p.is_file():
+                nfo = p
+                break
+
+    if nfo is not None:
+        try:
+            root = ET.parse(nfo).getroot()
+            for node in root.findall("./actor/name"):
+                if node.text and node.text.strip():
+                    actors.append(node.text.strip())
+            for tag in ("premiered", "releasedate", "release"):
+                val = _extract_ymd_or_year(root.findtext(tag) or "")
+                if val:
+                    release_date = val
+                    break
+            if not release_date:
+                tagline = root.findtext("tagline") or ""
+                m_tag = YMD_RE.search(tagline)
+                if m_tag:
+                    release_date = f"{int(m_tag.group(1)):04d}-{int(m_tag.group(2)):02d}-{int(m_tag.group(3)):02d}"
+            if not release_date:
+                release_date = _extract_ymd_or_year(root.findtext("year") or "")
+        except Exception:
+            try:
+                raw_txt = nfo.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                raw_txt = ""
+            if raw_txt:
+                for m_act in XML_ACTOR_RE.finditer(raw_txt):
+                    val = m_act.group(1).strip()
+                    if val:
+                        actors.append(val)
+                for tag in ("premiered", "releasedate", "release", "tagline", "year"):
+                    m_dt = re.search(rf"<{tag}\b[^>]*>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</{tag}>", raw_txt, re.I | re.S)
+                    if m_dt:
+                        val = _extract_ymd_or_year(m_dt.group(1))
+                        if val:
+                            release_date = val
+                            break
+
+    # Folder name fallback: '{CODE} {ACTORS} {YEAR}'
+    eff_code = (code or parse_code(strm_path.name, "JP") or parse_code(strm_path.parent.name, "JP") or "").strip()
+    if (not actors or not release_date) and eff_code and strm_path.parent.name:
+        folder_name = strm_path.parent.name.strip()
+        m_prefix = re.match(rf"^{re.escape(eff_code)}(?:[\s._-]+(.*))?$", folder_name, re.I)
+        if m_prefix:
+            rest = (m_prefix.group(1) or "").strip()
+            m_yr = re.search(r"(?:^|\s)((?:19|20)\d{2})$", rest)
+            if m_yr:
+                if not release_date:
+                    release_date = m_yr.group(1)
+                rest = rest[:m_yr.start()].strip()
+            if not actors and rest:
+                for part in re.split(r"[,，/、]+", rest):
+                    tok = part.strip()
+                    if tok:
+                        actors.append(tok)
+
+    return {
+        "actors": _format_actor_summary(actors),
+        "release_date": release_date or "未知",
+    }
 
 
 def parse_csv_tokens(raw: str) -> List[str]:
@@ -420,8 +524,17 @@ class LtxUpgrader:
             new_cloud_path = parse_cloud_path_from_strm(
                 new_strm_text, rule.cloud_inbox, allowed_root=allowed_media_root
             )
+            meta = read_movie_nfo_meta(new_strm, code=code)
+            if meta["actors"] == "未知" or meta["release_date"] == "未知":
+                old_meta = read_movie_nfo_meta(old_lib, code=code)
+                if meta["actors"] == "未知":
+                    meta["actors"] = old_meta["actors"]
+                if meta["release_date"] == "未知":
+                    meta["release_date"] = old_meta["release_date"]
 
             if not self.cleanup_old_after_upgrade:
+                cleaned_msg = "按配置保留老版不自动删除"
+                detail = f"新版 LTX 已入库（{new_strm.name}），{cleaned_msg}"
                 self.store.upsert(
                     code=code,
                     zone_name=rule.name,
@@ -429,9 +542,22 @@ class LtxUpgrader:
                     status="COMPLETED",
                     old_library_path=row["old_library_path"],
                     completed_at=now_str,
-                    detail=f"新版 LTX 已入库（{new_strm.name}），按配置保留老版不自动删除",
+                    detail=detail,
                 )
                 report.completed_replacements += 1
+                report.events.append(
+                    {
+                        "time": now_str,
+                        "code": code,
+                        "status": "COMPLETED",
+                        "detail": detail,
+                        "actors": meta["actors"],
+                        "release_date": meta["release_date"],
+                        "new_name": new_strm.name,
+                        "cleaned": cleaned_msg,
+                        "submitted_at": row.get("submitted_at") or "",
+                    }
+                )
                 continue
 
             if self.dry_run:
@@ -442,6 +568,11 @@ class LtxUpgrader:
                         "code": code,
                         "status": "DRY_CLEANUP_OLD",
                         "detail": f"演练：检测到新版 {new_strm.name} 已入库，将安全清理老版 {old_lib.name}",
+                        "actors": meta["actors"],
+                        "release_date": meta["release_date"],
+                        "new_name": new_strm.name,
+                        "cleaned": f"演练：拟清理 {old_lib.name}",
+                        "submitted_at": row.get("submitted_at") or "",
                     }
                 )
                 continue
@@ -524,7 +655,8 @@ class LtxUpgrader:
                     if self.dav.delete_file(cloud_path, dry_run=False):
                         cleaned_parts.append("老库115源文件")
 
-            detail = f"新版 {new_strm.name} 已入库，已安全清理：{' + '.join(cleaned_parts) or '老成品已由刮削器替换'}"
+            cleaned_desc = " + ".join(cleaned_parts) or "老成品已由刮削器替换"
+            detail = f"新版 {new_strm.name} 已入库，已安全清理：{cleaned_desc}"
             self.store.upsert(
                 code=code,
                 zone_name=rule.name,
@@ -538,7 +670,17 @@ class LtxUpgrader:
             )
             report.completed_replacements += 1
             report.events.append(
-                {"time": now_str, "code": code, "status": "COMPLETED", "detail": detail}
+                {
+                    "time": now_str,
+                    "code": code,
+                    "status": "COMPLETED",
+                    "detail": detail,
+                    "actors": meta["actors"],
+                    "release_date": meta["release_date"],
+                    "new_name": new_strm.name,
+                    "cleaned": cleaned_desc,
+                    "submitted_at": row.get("submitted_at") or "",
+                }
             )
             self._log(f"[LTX] COMPLETED {code}: {detail}")
 
@@ -558,6 +700,24 @@ class LtxUpgrader:
         old_parent = Path(existing.get("old_library_path") or "").parent
         if old_parent.is_dir() and old_parent not in search_dirs:
             search_dirs.append(old_parent)
+        brand_dir = old_parent.parent
+        try:
+            lib_root = Path(rule.local_library).resolve()
+            brand_resolved = brand_dir.resolve()
+            inside_lib = brand_dir.is_dir() and (
+                brand_resolved == lib_root or lib_root in brand_resolved.parents
+            )
+        except OSError:
+            inside_lib = False
+        if inside_lib:
+            for d in sorted(brand_dir.iterdir()):
+                if (
+                    d.is_dir()
+                    and d.name != ".ngi-wash-recycle"
+                    and norm_code.lower() in d.name.lower()
+                    and d not in search_dirs
+                ):
+                    search_dirs.append(d)
         seen: Set[str] = set()
         for d in search_dirs:
             for p in d.glob("*.strm"):
@@ -679,6 +839,8 @@ class LtxUpgrader:
 
                 report.candidates_found += 1
                 art = ltx_articles[code][0]
+                meta = read_movie_nfo_meta(primary_strm, code=code)
+                upgrade_label = "老破解 → LTX" if reason == "old_crack" else "有码 → LTX"
                 idx_entry = self.index.lookup_by_library_path(str(primary_strm)) or {}
                 old_inbox = idx_entry.get("inbox_path") or ""
                 old_cloud = idx_entry.get("cloud_path") or ""
@@ -726,7 +888,17 @@ class LtxUpgrader:
                         detail=detail,
                     )
                     report.events.append(
-                        {"time": now_str, "code": code, "status": "DRY_SUBMIT", "detail": detail}
+                        {
+                            "time": now_str,
+                            "code": code,
+                            "status": "DRY_SUBMIT",
+                            "detail": detail,
+                            "actors": meta["actors"],
+                            "release_date": meta["release_date"],
+                            "reason": reason,
+                            "upgrade_label": upgrade_label,
+                            "tid": art["tid"],
+                        }
                     )
                     continue
 
@@ -753,7 +925,17 @@ class LtxUpgrader:
                         detail=detail,
                     )
                     report.events.append(
-                        {"time": now_str, "code": code, "status": "SUBMITTED", "detail": detail}
+                        {
+                            "time": now_str,
+                            "code": code,
+                            "status": "SUBMITTED",
+                            "detail": detail,
+                            "actors": meta["actors"],
+                            "release_date": meta["release_date"],
+                            "reason": reason,
+                            "upgrade_label": upgrade_label,
+                            "tid": art["tid"],
+                        }
                     )
                     self._log(f"[LTX] SUBMITTED {code} tid={art['tid']} -> {rule.cloud_staging}")
                 except Exception as exc:
@@ -772,7 +954,17 @@ class LtxUpgrader:
                         detail=detail,
                     )
                     report.events.append(
-                        {"time": now_str, "code": code, "status": "FAILED", "detail": detail}
+                        {
+                            "time": now_str,
+                            "code": code,
+                            "status": "FAILED",
+                            "detail": detail,
+                            "actors": meta["actors"],
+                            "release_date": meta["release_date"],
+                            "reason": reason,
+                            "upgrade_label": upgrade_label,
+                            "tid": art["tid"],
+                        }
                     )
                     self._log(f"[LTX] FAILED {code}: {exc}")
 

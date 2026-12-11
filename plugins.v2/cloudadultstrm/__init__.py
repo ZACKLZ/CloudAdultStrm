@@ -11,7 +11,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 from apscheduler.triggers.cron import CronTrigger
@@ -24,6 +24,12 @@ try:
     from app.schemas.types import NotificationChannel
 except ImportError:  # pragma: no cover - fallback for minimal test stubs
     NotificationChannel = None  # type: ignore[assignment]
+
+try:
+    from app.schemas.message import NotificationBlock, NotificationContent
+except ImportError:  # pragma: no cover - fallback for minimal test stubs
+    NotificationBlock = None  # type: ignore[assignment]
+    NotificationContent = None  # type: ignore[assignment]
 
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
@@ -47,6 +53,7 @@ from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS, parse_code
 from .webdav import WebDAVClient
 
 MAX_AUDIT_ITEMS = 80
+NOTIFY_DIVIDER = "━━━━━━━━━━━━━━"
 
 
 class CloudAdultStrm(_PluginBase):
@@ -55,7 +62,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.5"
+    plugin_version = "2.1.6"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -272,7 +279,28 @@ class CloudAdultStrm(_PluginBase):
             return mt
         return MessageType.Plugin
 
-    def _send_notify(self, title: str, text: str) -> None:
+    @staticmethod
+    def _build_rich_content(
+        title: str,
+        blocks: Optional[List[Tuple[Optional[str], Optional[str]]]],
+    ) -> Any:
+        if not blocks or NotificationContent is None or NotificationBlock is None:
+            return None
+        nb_list = [
+            NotificationBlock(title=t, text=b)
+            for t, b in blocks
+            if t is not None or b is not None
+        ]
+        if not nb_list:
+            return None
+        return NotificationContent(title=title, blocks=nb_list)
+
+    def _send_notify(
+        self,
+        title: str,
+        text: str,
+        blocks: Optional[List[Tuple[Optional[str], Optional[str]]]] = None,
+    ) -> None:
         if not self._notify:
             return
         try:
@@ -284,6 +312,9 @@ class CloudAdultStrm(_PluginBase):
             channel = self._resolve_notify_channel()
             if channel is not None:
                 kwargs["channel"] = channel
+            rich = self._build_rich_content(title, blocks)
+            if rich is not None:
+                kwargs["rich_content"] = rich
             self.post_message(**kwargs)
         except Exception as exc:
             logger.warning(f"[CloudAdultStrm] Notification failed: {exc}")
@@ -325,11 +356,8 @@ class CloudAdultStrm(_PluginBase):
             rep = upgrader.complete_single_code(rule, code, candidate_dir=candidate_dir)
         if rep.completed_replacements > 0:
             ev = rep.events[0] if rep.events else {}
-            detail = ev.get("detail") or "新版已入库并清理老版"
-            self._send_notify(
-                f"115成人STRM管家 · 洗版完成（{code}）",
-                f"番号：{code}\n结果：{detail}",
-            )
+            title, text, blocks = self._format_ltx_single_complete_notify(code, ev)
+            self._send_notify(title, text, blocks=blocks)
             return True
         if allow_retry:
             def _delayed():
@@ -356,7 +384,8 @@ class CloudAdultStrm(_PluginBase):
         row = self._ltx_store.get(code.upper())
         if not row or row.get("status") != "SUBMITTED":
             return False
-        self._finalize_ltx_code(rule, code.upper(), lib_p.parent, allow_retry=True)
+        target_dir = sibling_strms[0].parent if sibling_strms else lib_p.parent
+        self._finalize_ltx_code(rule, code.upper(), target_dir, allow_retry=True)
         return True
 
     def _append_delete_audit(self, record: dict) -> None:
@@ -437,16 +466,8 @@ class CloudAdultStrm(_PluginBase):
 
             # Notify only when meaningful activity / quarantine / error happened
             if stats.moved or stats.quarantined or stats.errors:
-                mode_tag = "【演练】" if self._organize_dry_run else ""
-                dir_part = f" | 清空目录：{stats.cleaned_dirs}" if stats.cleaned_dirs else ""
-                lines = [
-                    f"清洗转移：{stats.moved} | 清垃圾：{stats.deleted}{dir_part} | 撞名跳过：{stats.exists}",
-                    f"隔离待处理：{stats.quarantined} | 未识别：{stats.unparsed} | 报错：{stats.errors}",
-                ]
-                q_items = [e["src"] for e in stats.events if e["action"] in ("QUARANTINE", "UNPARSED")][:5]
-                if q_items:
-                    lines.append("待人工确认：\n" + "\n".join(f"- {p}" for p in q_items))
-                self._send_notify(f"115成人STRM管家 · 云端整理{mode_tag}", "\n".join(lines))
+                title, text, blocks = self._format_organize_notify(stats, self._organize_dry_run)
+                self._send_notify(title, text, blocks=blocks)
             return summary
         finally:
             self._organize_lock.release()
@@ -471,17 +492,236 @@ class CloudAdultStrm(_PluginBase):
         return " / ".join(issues) if issues else "全部正常"
 
     @classmethod
-    def _format_health_notify_text(cls, report: dict) -> str:
-        lines = [f"时间：{report.get('checked_at', '-')} ｜ 硬链索引：{report.get('indexed_links', 0)} 部"]
+    def _format_organize_notify(
+        cls,
+        stats: OrganizeStats,
+        dry_run: bool,
+    ) -> Tuple[str, str, List[Tuple[Optional[str], Optional[str]]]]:
+        mode_tag = "（演练模式）" if dry_run else ""
+        title = f"115成人STRM管家 · 云端整理{mode_tag}"
+        dir_part = f"｜清空目录：{stats.cleaned_dirs}" if stats.cleaned_dirs else ""
+        summary_1 = f"清洗转移：{stats.moved}｜清垃圾：{stats.deleted}{dir_part}｜撞名跳过：{stats.exists}"
+        summary_2 = f"隔离待处理：{stats.quarantined}｜未识别：{stats.unparsed}｜报错：{stats.errors}"
+        lines = [
+            NOTIFY_DIVIDER,
+            "📊 处理汇总",
+            f"• {summary_1}",
+            f"• {summary_2}",
+        ]
+        blocks: List[Tuple[Optional[str], Optional[str]]] = [
+            ("📊 处理汇总", f"{summary_1}\n{summary_2}"),
+        ]
+
+        moved_events = [e for e in stats.events if e.get("action") in ("MOVE_OK", "DRY_MOVE")]
+        if moved_events:
+            sec_title = (
+                f"🧪 演练拟入库文件（{len(moved_events)} 部）"
+                if dry_run
+                else f"📦 本次入库文件（{len(moved_events)} 部）"
+            )
+            moved_names = [
+                PurePosixPath(e.get("dest") or e.get("src") or "").name
+                for e in moved_events
+                if (e.get("dest") or e.get("src"))
+            ]
+            shown = moved_names[:10]
+            lines.extend([NOTIFY_DIVIDER, sec_title])
+            body_lines = [f"• {name}" for name in shown]
+            if len(moved_names) > 10:
+                body_lines.append(f"… 等共 {len(moved_names)} 部")
+            lines.extend(body_lines)
+            blocks.append((sec_title, "\n".join(body_lines)))
+
+        q_items = [
+            e.get("src", "")
+            for e in stats.events
+            if e.get("action") in ("QUARANTINE", "UNPARSED") and e.get("src")
+        ][:5]
+        if q_items:
+            lines.extend([NOTIFY_DIVIDER, "⚠️ 待人工确认"])
+            q_lines = [f"• {p}" for p in q_items]
+            lines.extend(q_lines)
+            blocks.append(("⚠️ 待人工确认", "\n".join(q_lines)))
+
+        return title, "\n".join(lines), blocks
+
+    @classmethod
+    def _format_health_notify(
+        cls,
+        report: dict,
+    ) -> Tuple[str, str, List[Tuple[Optional[str], Optional[str]]]]:
+        total_issues = int(report.get("total_issues", 0) or 0)
+        title = (
+            f"115成人STRM管家 · 健康巡检异常 ({total_issues} 项)"
+            if total_issues > 0
+            else "115成人STRM管家 · 健康巡检正常"
+        )
+        checked_at = report.get("checked_at", "-")
+        indexed_links = report.get("indexed_links", 0)
+        overview_1 = f"巡检时间：{checked_at}"
+        overview_2 = f"硬链索引：{indexed_links} 部｜待处理异常：{total_issues} 项"
+
+        zone_lines: List[str] = []
+        zone_blocks: List[Tuple[Optional[str], Optional[str]]] = []
         for z in report.get("zones") or []:
             zone_label = cls._short_zone_name(z.get("zone", ""))
             status_text = cls._format_health_issue_summary(z)
-            lines.append(
-                f"- {zone_label}：已入库 {z.get('lib_total', 0)} 部"
+            badge = f"⚠️ {status_text}" if status_text != "全部正常" else "✅ 全部正常"
+            stat_text = (
+                f"已入库 {z.get('lib_total', 0)} 部"
                 f"（硬链 {z.get('inbox_total', 0)} / 漏刮 {z.get('inbox_unlinked', 0)}）"
-                f"｜{status_text}"
+                f"｜{badge}"
             )
-        return "\n".join(lines)
+            zone_lines.append(f"• {zone_label}：{stat_text}")
+            zone_blocks.append((zone_label, stat_text))
+
+        lines = [
+            NOTIFY_DIVIDER,
+            "🩺 巡检概览",
+            f"• {overview_1}",
+            f"• {overview_2}",
+            NOTIFY_DIVIDER,
+            "📂 各分区状态",
+            *zone_lines,
+        ]
+        blocks: List[Tuple[Optional[str], Optional[str]]] = [
+            ("🩺 巡检概览", f"{overview_1}\n{overview_2}"),
+            ("📂 各分区状态", None),
+            *zone_blocks,
+        ]
+        return title, "\n".join(lines), blocks
+
+    @classmethod
+    def _format_health_notify_text(cls, report: dict) -> str:
+        return cls._format_health_notify(report)[1]
+
+    @classmethod
+    def _format_ltx_single_complete_notify(
+        cls,
+        code: str,
+        ev: dict,
+    ) -> Tuple[str, str, List[Tuple[Optional[str], Optional[str]]]]:
+        title = f"115成人STRM管家 · 洗版完成（{code}）"
+        actors = ev.get("actors") or "未知"
+        rel = ev.get("release_date") or "未知"
+        new_name = ev.get("new_name") or "-"
+        cleaned = ev.get("cleaned") or ev.get("detail") or "老成品已由刮削器替换"
+        lines = [
+            NOTIFY_DIVIDER,
+            "🎬 影片信息",
+            f"• 番号：{code}",
+            f"• 演员：{actors}",
+            f"• 发行：{rel}",
+            NOTIFY_DIVIDER,
+            "✅ 洗版结果",
+            f"• 新版入库：{new_name}",
+            f"• 老版清理：{cleaned}",
+        ]
+        blocks: List[Tuple[Optional[str], Optional[str]]] = [
+            ("🎬 影片信息", f"番号：{code}\n演员：{actors}\n发行：{rel}"),
+            ("✅ 洗版结果", f"新版入库：{new_name}\n老版清理：{cleaned}"),
+        ]
+        return title, "\n".join(lines), blocks
+
+    @classmethod
+    def _format_ltx_report_notify(
+        cls,
+        report: Any,
+        dry_run: bool,
+        scheduled_followup: bool,
+        delays: Tuple[float, ...],
+    ) -> Tuple[str, str, List[Tuple[Optional[str], Optional[str]]]]:
+        mode = "（演练模式）" if dry_run else ""
+        title = f"115成人STRM管家 · LTX 破解洗版报告{mode}"
+        events = list(getattr(report, "events", None) or [])
+        push_statuses = ("DRY_SUBMIT",) if dry_run else ("SUBMITTED",)
+        done_statuses = ("DRY_CLEANUP_OLD",) if dry_run else ("COMPLETED",)
+        submitted_events = [e for e in events if e.get("status") in push_statuses]
+        completed_events = [e for e in events if e.get("status") in done_statuses]
+        failed_events = [e for e in events if e.get("status") == "FAILED"]
+
+        pushed_count = int(report.dry_would_submit if dry_run else report.submitted)
+        completed_count = int(report.dry_would_cleanup_old if dry_run else report.completed_replacements)
+        push_label = "演练拟推" if dry_run else "本次推送"
+
+        overview_items = [
+            f"扫描片库：{report.scanned_movies} 部（JP）",
+            f"命中待洗：{report.candidates_found} 部｜待复核：{report.review_items} 部",
+            f"{push_label}：{pushed_count} 部｜异常：{report.errors} 条",
+        ]
+        lines = [NOTIFY_DIVIDER, "📊 本轮概览", *(f"• {x}" for x in overview_items)]
+        blocks: List[Tuple[Optional[str], Optional[str]]] = [
+            ("📊 本轮概览", "\n".join(overview_items)),
+        ]
+
+        if submitted_events or pushed_count > 0:
+            item_cnt = len(submitted_events) if submitted_events else pushed_count
+            sec_title = (
+                f"🧪 演练拟推清单（{item_cnt} 部）"
+                if dry_run
+                else f"🚀 本次推送清单（{item_cnt} 部）"
+            )
+            lines.extend([NOTIFY_DIVIDER, sec_title])
+            blocks.append((sec_title, None))
+            if submitted_events:
+                for idx, ev in enumerate(submitted_events, 1):
+                    code = ev.get("code") or "-"
+                    actors = ev.get("actors") or "未知"
+                    rel = ev.get("release_date") or "未知"
+                    up_lbl = ev.get("upgrade_label") or (
+                        "老破解 → LTX" if ev.get("reason") == "old_crack" else "有码 → LTX"
+                    )
+                    lines.append(f"{idx}. {code}｜{actors}")
+                    lines.append(f"   发行 {rel} · {up_lbl}")
+                    blocks.append((f"{code} · {actors}", f"发行 {rel} ｜ {up_lbl}"))
+            else:
+                lines.append(f"• 本轮共推送 {pushed_count} 部（暂无明细）")
+                blocks.append((f"{push_label} {pushed_count} 部", "暂无明细"))
+
+        if completed_events or completed_count > 0:
+            done_cnt = len(completed_events) if completed_events else completed_count
+            comp_title = (
+                f"🧪 演练拟清上批在途（{done_cnt} 部）"
+                if dry_run
+                else f"✅ 顺带结清上批在途（{done_cnt} 部）"
+            )
+            lines.extend([NOTIFY_DIVIDER, comp_title])
+            blocks.append((comp_title, None))
+            if completed_events:
+                for ev in completed_events:
+                    code = ev.get("code") or "-"
+                    actors = ev.get("actors") or "未知"
+                    rel = ev.get("release_date") or "未知"
+                    cleaned = ev.get("cleaned") or ""
+                    if dry_run or cleaned == "按配置保留老版不自动删除" or not cleaned:
+                        result_line = ev.get("detail") or "新版已入库"
+                    else:
+                        result_line = f"新版已入库，已安全清理：{cleaned}"
+                    lines.append(f"• {code}｜{actors}（发行 {rel}）")
+                    lines.append(f"  {result_line}")
+                    blocks.append((f"{code} · {actors}（发行 {rel}）", result_line))
+            else:
+                msg = f"共结清 {completed_count} 部历史在途任务"
+                lines.append(f"• {msg}")
+                blocks.append(("历史在途结清", msg))
+
+        if failed_events:
+            fail_title = f"⚠️ 异常明细（{len(failed_events)} 条）"
+            lines.extend([NOTIFY_DIVIDER, fail_title])
+            blocks.append((fail_title, None))
+            for ev in failed_events:
+                code = ev.get("code") or "-"
+                detail = ev.get("detail") or "未知异常"
+                lines.append(f"• {code}｜{detail}")
+                blocks.append((code, detail))
+
+        if scheduled_followup and delays:
+            mins_desc = " / ".join(f"+{int(round(d / 60.0))}m" for d in delays)
+            relay_body = f"{mins_desc} 自动搬运（洗完提前收工）"
+            lines.extend([NOTIFY_DIVIDER, f"⏱️ 智能接力：{relay_body}"])
+            blocks.append(("⏱️ 智能接力", relay_body))
+
+        return title, "\n".join(lines), blocks
 
     def run_inspect_task(self) -> Optional[dict]:
         if not self._enabled or not self._rules or not self._index:
@@ -495,12 +735,8 @@ class CloudAdultStrm(_PluginBase):
         )
 
         if report["total_issues"] > 0 or not self._inspect_only_on_issue:
-            title = (
-                f"115成人STRM管家 · 健康巡检异常 ({report['total_issues']} 项)"
-                if report["total_issues"] > 0
-                else "115成人STRM管家 · 健康巡检正常"
-            )
-            self._send_notify(title, self._format_health_notify_text(report))
+            title, text, blocks = self._format_health_notify(report)
+            self._send_notify(title, text, blocks=blocks)
         return report
 
     # ------------------------------------------------------------------
@@ -671,22 +907,20 @@ class CloudAdultStrm(_PluginBase):
             if not self._ltx_dry_run and report.submitted > 0 and self._organize_enabled:
                 self._schedule_post_ltx_organize(report.submitted)
                 scheduled_followup = True
-            if report.submitted or report.dry_would_submit or report.completed_replacements or report.errors:
-                mode = "（演练模式）" if self._ltx_dry_run else ""
-                notify_lines = [
-                    f"扫描 JP 片库：{report.scanned_movies} 部",
-                    f"命中待升级：{report.candidates_found} 部（复核 {report.review_items} 部）",
-                    f"本次推送：{report.dry_would_submit if self._ltx_dry_run else report.submitted} 部",
-                    f"新版已入库并清理老版：{report.dry_would_cleanup_old if self._ltx_dry_run else report.completed_replacements} 部",
-                    f"异常：{report.errors} 条",
-                ]
-                if scheduled_followup:
-                    mins_desc = " / ".join(f"+{int(round(d / 60.0))}m" for d in self.POST_LTX_ORGANIZE_DELAYS)
-                    notify_lines.append(f"智能接力：{mins_desc} 自动搬运（洗完提前收工）")
-                self._send_notify(
-                    f"115成人STRM管家 · LTX 破解洗版报告{mode}",
-                    "\n".join(notify_lines),
+            if (
+                report.submitted
+                or report.dry_would_submit
+                or report.completed_replacements
+                or report.dry_would_cleanup_old
+                or report.errors
+            ):
+                title, text, blocks = self._format_ltx_report_notify(
+                    report=report,
+                    dry_run=self._ltx_dry_run,
+                    scheduled_followup=scheduled_followup,
+                    delays=self.POST_LTX_ORGANIZE_DELAYS,
                 )
+                self._send_notify(title, text, blocks=blocks)
             return summary
         except Exception as exc:
             logger.error(f"[CloudAdultStrm] LTX 洗版任务异常：{exc}")

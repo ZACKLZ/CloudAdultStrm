@@ -16,12 +16,14 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from .inode_index import InodeIndex, parse_cloud_path_from_strm
 from .models import ZoneRule
 from .sanitizer import parse_code
 from .webdav import WebDAVClient
+
+NOTIFY_DIVIDER = "━━━━━━━━━━━━━━"
 
 
 class SafeCloudDeleter:
@@ -57,6 +59,64 @@ class SafeCloudDeleter:
         self._event_times: Deque[float] = collections.deque()
         self._lock = threading.Lock()
         self._in_flight: set = set()
+
+    def _emit_notify(
+        self,
+        title: str,
+        text: str,
+        blocks: Optional[List[Tuple[Optional[str], Optional[str]]]] = None,
+    ) -> None:
+        if blocks is not None:
+            try:
+                self._notify(title, text, blocks=blocks)
+                return
+            except TypeError:
+                pass
+        self._notify(title, text)
+
+    def _find_cross_folder_wash_strms(self, rule: ZoneRule, lib_p: Path) -> List[Path]:
+        """Find sibling .strm files of the same movie code in another directory under the same brand dir.
+
+        Handles scraper actor-name translations (e.g. 'JUR-205 めぐり...' -> 'JUR-205 藤浦惠...')
+        where the new LTX .strm lands in a newly named sibling folder and the old folder becomes empty.
+        """
+        code = parse_code(lib_p.name, rule.region) or parse_code(lib_p.parent.name, rule.region)
+        if not code:
+            return []
+        brand_dir = lib_p.parent.parent
+        try:
+            lib_root = Path(rule.local_library).resolve()
+            brand_resolved = brand_dir.resolve()
+            inside_lib = brand_dir.is_dir() and (
+                brand_resolved == lib_root or lib_root in brand_resolved.parents
+            )
+        except OSError:
+            inside_lib = False
+        if not inside_lib:
+            return []
+
+        code_upper = code.upper()
+        code_lower = code.lower()
+        found: List[Path] = []
+        try:
+            subdirs = sorted(brand_dir.iterdir())
+        except OSError:
+            return []
+        for d in subdirs:
+            if not d.is_dir() or d == lib_p.parent or d.name == ".ngi-wash-recycle":
+                continue
+            if code_lower not in d.name.lower():
+                continue
+            try:
+                for p in sorted(d.glob("*.strm")):
+                    if not p.is_file():
+                        continue
+                    p_code = parse_code(p.name, rule.region) or parse_code(d.name, rule.region) or ""
+                    if p_code.upper() == code_upper:
+                        found.append(p)
+            except OSError:
+                continue
+        return found
 
     def _match_zone(self, item_path: str) -> Optional[tuple]:
         for rule in self.rules:
@@ -153,9 +213,22 @@ class SafeCloudDeleter:
             rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f"{self.breaker_window_seconds} 秒内删片超过 {self.breaker_max_events} 部，已自动熔断暂停")
             self._log(f"[Deleter] CIRCUIT_BREAKER tripped on {local_lib_path}")
             self._audit(rec)
-            self._notify(
+            trigger_target = item_name or local_lib_path
+            breaker_reason = (
+                f"在 {self.breaker_window_seconds} 秒内收到超过 {self.breaker_max_events} 条删片事件，"
+                "已自动熔断暂停云端删除！"
+            )
+            self._emit_notify(
                 "115成人STRM管家 · 批量删除熔断告警",
-                f"在 {self.breaker_window_seconds} 秒内收到超过 {self.breaker_max_events} 条删片事件，已自动熔断暂停云端删除！\n触发文件：{item_name or local_lib_path}",
+                "\n".join([
+                    NOTIFY_DIVIDER,
+                    "🚨 触发熔断保护",
+                    f"• 原因：{breaker_reason}",
+                    f"• 触发：{trigger_target}",
+                ]),
+                blocks=[
+                    ("🚨 触发熔断保护", f"原因：{breaker_reason}\n触发：{trigger_target}"),
+                ],
             )
             return rec
 
@@ -202,26 +275,36 @@ class SafeCloudDeleter:
                 self._audit(rec)
                 return rec
 
-            # Guard 2a: check if another .strm exists in the same folder (wash / rename)
-            if lib_p.parent.is_dir():
-                sibling_strms = [p for p in lib_p.parent.glob("*.strm") if p.is_file()]
-                if sibling_strms:
-                    if self._on_wash_detected:
-                        try:
-                            if self._on_wash_detected(rule, lib_p, sibling_strms):
-                                self._log(f"[Deleter] HANDED_OFF_TO_LTX {local_lib_path} -> {sibling_strms[0].name}")
-                                return self._make_record(
-                                    "HANDED_OFF_TO_LTX",
-                                    rule.name,
-                                    local_lib_path,
-                                    detail=f"已交由 LTX 洗版模块自动验收并清理旧版：{sibling_strms[0].name}",
-                                )
-                        except Exception as exc:
-                            self._log(f"[Deleter] wash handoff error for {local_lib_path}: {exc}")
-                    rec = self._make_record("SKIP_WASH_SIBLING", rule.name, local_lib_path, detail=f"同目录已存在新版 STRM（洗版/换源保护，未删 115）：{sibling_strms[0].name}")
-                    self._log(f"[Deleter] SKIP_WASH_SIBLING {local_lib_path}")
-                    self._audit(rec)
-                    return rec
+            # Guard 2a: check if another .strm exists in the same folder or cross-folder sibling (wash / actor rename)
+            sibling_strms = [p for p in lib_p.parent.glob("*.strm") if p.is_file()] if lib_p.parent.is_dir() else []
+            cross_strms = [] if sibling_strms else self._find_cross_folder_wash_strms(rule, lib_p)
+            matched_strms = sibling_strms or cross_strms
+            is_cross = bool(cross_strms) and not sibling_strms
+            if matched_strms:
+                if self._on_wash_detected:
+                    try:
+                        if self._on_wash_detected(rule, lib_p, matched_strms):
+                            suffix = " (cross-folder)" if is_cross else ""
+                            self._log(f"[Deleter] HANDED_OFF_TO_LTX{suffix} {local_lib_path} -> {matched_strms[0].name}")
+                            return self._make_record(
+                                "HANDED_OFF_TO_LTX",
+                                rule.name,
+                                local_lib_path,
+                                detail=f"已交由 LTX 洗版模块自动验收并清理旧版：{matched_strms[0].name}",
+                            )
+                    except Exception as exc:
+                        self._log(f"[Deleter] wash handoff error for {local_lib_path}: {exc}")
+                scope_hint = "跨目录（演员改名）" if is_cross else "同目录"
+                rec = self._make_record(
+                    "SKIP_WASH_SIBLING",
+                    rule.name,
+                    local_lib_path,
+                    detail=f"{scope_hint}已存在新版 STRM（洗版/换源保护，未删 115）：{matched_strms[0].name}",
+                )
+                suffix = " (cross-folder)" if is_cross else ""
+                self._log(f"[Deleter] SKIP_WASH_SIBLING{suffix} {local_lib_path}")
+                self._audit(rec)
+                return rec
 
             # Guard 2b: check recent .ngi-wash-recycle activity for this code
             if self._has_recent_wash_activity(rule, lib_p):
@@ -286,9 +369,23 @@ class SafeCloudDeleter:
                 rec = self._make_record("DRY_DELETE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="演练模式：已精准匹配 115 源文件与本地硬链 STRM（未执行真实删除）")
                 self._log(f"[Deleter] DRY_DELETE cloud={cloud_path} inbox={inbox_p}")
                 self._audit(rec)
-                self._notify(
+                movie_title = item_name or lib_p.stem
+                self._emit_notify(
                     "115成人STRM管家 · 删片联动（演练模式）",
-                    f"命中影片：{item_name or lib_p.stem}\n拟删 115：{cloud_path}\n拟删硬链：{inbox_p.name}\n（当前为演练模式，未执行真实删除）",
+                    "\n".join([
+                        NOTIFY_DIVIDER,
+                        "🧪 演练命中详情",
+                        f"• 影片：{movie_title}",
+                        f"• 拟删 115：{cloud_path}",
+                        f"• 拟删硬链：{inbox_p.name}",
+                        "• 说明：当前为演练模式，未执行真实删除",
+                    ]),
+                    blocks=[
+                        (
+                            "🧪 演练命中详情",
+                            f"影片：{movie_title}\n拟删 115：{cloud_path}\n拟删硬链：{inbox_p.name}\n说明：当前为演练模式，未执行真实删除",
+                        ),
+                    ],
                 )
                 return rec
 
@@ -310,9 +407,23 @@ class SafeCloudDeleter:
             rec = self._make_record(status, rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail=detail)
             self._log(f"[Deleter] {status} cloud={cloud_path} inbox={inbox_p}")
             self._audit(rec)
-            self._notify(
+            movie_title = item_name or lib_p.stem
+            cloud_line = f"已删 115：{cloud_path}" if cloud_deleted else f"115 状态：云端已无此文件（{cloud_path}）"
+            self._emit_notify(
                 "115成人STRM管家 · 已联动清理云端",
-                f"影片：{item_name or lib_p.stem}\n已删 115：{cloud_path}\n已删硬链：{inbox_p.name}",
+                "\n".join([
+                    NOTIFY_DIVIDER,
+                    "🗑️ 清理结果",
+                    f"• 影片：{movie_title}",
+                    f"• {cloud_line}",
+                    f"• 已删硬链：{inbox_p.name}",
+                ]),
+                blocks=[
+                    (
+                        "🗑️ 清理结果",
+                        f"影片：{movie_title}\n{cloud_line}\n已删硬链：{inbox_p.name}",
+                    ),
+                ],
             )
             return rec
         except Exception as exc:

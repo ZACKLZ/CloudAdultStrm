@@ -740,13 +740,19 @@ class TestPluginV211Features(unittest.TestCase):
         text = CloudAdultStrm._format_health_notify_text(report)
         self.assertEqual(
             text,
-            "时间：2026-12-09 21:14:06 ｜ 硬链索引：313 部\n"
-            "- JP：已入库 1164 部（硬链 19 / 漏刮 0）｜全部正常\n"
-            "- EN：已入库 327 部（硬链 76 / 漏刮 0）｜全部正常\n"
-            "- CN：已入库 240 部（硬链 218 / 漏刮 0）｜缺封面 46",
+            "━━━━━━━━━━━━━━\n"
+            "🩺 巡检概览\n"
+            "• 巡检时间：2026-12-09 21:14:06\n"
+            "• 硬链索引：313 部｜待处理异常：46 项\n"
+            "━━━━━━━━━━━━━━\n"
+            "📂 各分区状态\n"
+            "• JP：已入库 1164 部（硬链 19 / 漏刮 0）｜✅ 全部正常\n"
+            "• EN：已入库 327 部（硬链 76 / 漏刮 0）｜✅ 全部正常\n"
+            "• CN：已入库 240 部（硬链 218 / 漏刮 0）｜⚠️ 缺封面 46",
         )
         self.assertNotIn("入箱", text)
         self.assertNotIn("JP:JP", text)
+        self.assertNotIn("**", text)
 
     def test_form_layout_clean_top_and_tabbed_triggers(self):
         plugin = CloudAdultStrm()
@@ -881,6 +887,340 @@ class TestPluginV211Features(unittest.TestCase):
             dav.delete_empty_dir("/115open/云下载/adult/JP/has_hidden", allowed_root="/115open/云下载/adult/JP")
         )
         self.assertIn("/115open/云下载/adult/JP/has_hidden", dav.tree)
+
+
+class TestPluginV216Features(unittest.TestCase):
+    """Tests for v2.1.6: NFO meta, dual-track notifications & cross-folder actor-rename wash handoff."""
+
+    def test_read_movie_nfo_meta_and_fallbacks(self):
+        from cloudadultstrm.ltx_upgrader import read_movie_nfo_meta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Standard NFO with single actor & premiered
+            d1 = root / "JUR" / "JUR-289 栗山莉绪 2025"
+            d1.mkdir(parents=True)
+            s1 = d1 / "JUR-289-LTX破解.strm"
+            s1.write_text("http://example/1", encoding="utf-8")
+            s1.with_suffix(".nfo").write_text(
+                "<movie><actor><name>栗山莉绪</name></actor><premiered>2025-04-21</premiered><year>2025</year></movie>",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                read_movie_nfo_meta(s1, code="JUR-289"),
+                {"actors": "栗山莉绪", "release_date": "2025-04-21"},
+            )
+
+            # 2) >=3 actors truncated + tagline date extraction + dedup
+            d2 = root / "PRED" / "PRED-999 多人 2024"
+            d2.mkdir(parents=True)
+            s2 = d2 / "PRED-999.strm"
+            s2.write_text("http://example/2", encoding="utf-8")
+            s2.with_suffix(".nfo").write_text(
+                "<movie>"
+                "<actor><name>演员A</name></actor>"
+                "<actor><name>演员B</name></actor>"
+                "<actor><name>演员A</name></actor>"
+                "<actor><name>演员C</name></actor>"
+                "<tagline>发行日期: 2024-11-09</tagline>"
+                "</movie>",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                read_movie_nfo_meta(s2, code="PRED-999"),
+                {"actors": "演员A、演员B 等3人", "release_date": "2024-11-09"},
+            )
+
+            # 3) Missing NFO -> folder-name fallback '{CODE} {ACTORS} {YEAR}'
+            d3 = root / "JUR" / "JUR-205 めぐり（藤浦めぐ）,大槻响 2025"
+            d3.mkdir(parents=True)
+            s3 = d3 / "JUR-205-C.strm"
+            s3.write_text("http://example/3", encoding="utf-8")
+            self.assertEqual(
+                read_movie_nfo_meta(s3, code="JUR-205"),
+                {"actors": "めぐり（藤浦めぐ）、大槻响", "release_date": "2025"},
+            )
+
+            # 4) Unrelated folder name without code should NOT leak brand dir as actor
+            d4 = root / "JUR"
+            s4 = d4 / "NOPE.strm"
+            s4.write_text("http://example/4", encoding="utf-8")
+            self.assertEqual(
+                read_movie_nfo_meta(s4, code="JUR-111"),
+                {"actors": "未知", "release_date": "未知"},
+            )
+
+    def test_ltx_report_single_complete_and_organize_notifications(self):
+        from dataclasses import dataclass as _dc, field as _fld
+        import cloudadultstrm as cas_mod
+        from cloudadultstrm.ltx_upgrader import LtxRunReport
+
+        @_dc
+        class _FakeBlock:
+            title: str | None = None
+            text: str | None = None
+
+        @_dc
+        class _FakeContent:
+            title: str | None = None
+            blocks: list = _fld(default_factory=list)
+
+        rep = LtxRunReport(
+            scanned_movies=1140,
+            candidates_found=8,
+            review_items=0,
+            submitted=2,
+            completed_replacements=1,
+            errors=0,
+            events=[
+                {
+                    "code": "IPZZ-727",
+                    "status": "COMPLETED",
+                    "actors": "佐佐木纱希",
+                    "release_date": "2025-08-12",
+                    "new_name": "IPZZ-727-LTX破解.strm",
+                    "cleaned": "老库115源文件",
+                    "detail": "新版 IPZZ-727-LTX破解.strm 已入库，已安全清理：老库115源文件",
+                },
+                {
+                    "code": "CAWB-060",
+                    "status": "SUBMITTED",
+                    "actors": "伊藤舞雪",
+                    "release_date": "2026-11-02",
+                    "upgrade_label": "有码 → LTX",
+                },
+                {
+                    "code": "JUR-289",
+                    "status": "SUBMITTED",
+                    "actors": "栗山莉绪",
+                    "release_date": "2025-04-21",
+                    "upgrade_label": "老破解 → LTX",
+                },
+            ],
+        )
+
+        title, text, blocks = CloudAdultStrm._format_ltx_report_notify(
+            rep, dry_run=False, scheduled_followup=True, delays=(120.0, 600.0)
+        )
+        self.assertEqual(title, "115成人STRM管家 · LTX 破解洗版报告")
+        self.assertIn("🚀 本次推送清单（2 部）", text)
+        self.assertIn("1. CAWB-060｜伊藤舞雪", text)
+        self.assertIn("发行 2026-11-02 · 有码 → LTX", text)
+        self.assertIn("2. JUR-289｜栗山莉绪", text)
+        self.assertIn("✅ 顺带结清上批在途（1 部）", text)
+        self.assertIn("• IPZZ-727｜佐佐木纱希（发行 2025-08-12）", text)
+        self.assertIn("⏱️ 智能接力：+2m / +10m 自动搬运（洗完提前收工）", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("###", text)
+        self.assertTrue(any(b[0] == "CAWB-060 · 伊藤舞雪" for b in blocks))
+
+        # When no completed_events and no errors, hide those sections
+        rep_clean = LtxRunReport(
+            scanned_movies=50,
+            candidates_found=1,
+            submitted=1,
+            events=[
+                {
+                    "code": "CAWB-060",
+                    "status": "SUBMITTED",
+                    "actors": "伊藤舞雪",
+                    "release_date": "2026-11-02",
+                    "upgrade_label": "有码 → LTX",
+                }
+            ],
+        )
+        _, text_clean, _ = CloudAdultStrm._format_ltx_report_notify(
+            rep_clean, dry_run=False, scheduled_followup=False, delays=()
+        )
+        self.assertNotIn("顺带结清", text_clean)
+        self.assertNotIn("异常明细", text_clean)
+        self.assertNotIn("智能接力", text_clean)
+
+        # Single complete notification
+        s_title, s_text, s_blocks = CloudAdultStrm._format_ltx_single_complete_notify(
+            "JUR-289", rep.events[0]
+        )
+        self.assertEqual(s_title, "115成人STRM管家 · 洗版完成（JUR-289）")
+        self.assertIn("• 演员：佐佐木纱希", s_text)
+        self.assertIn("• 发行：2025-08-12", s_text)
+        self.assertIn("• 新版入库：IPZZ-727-LTX破解.strm", s_text)
+        self.assertEqual(len(s_blocks), 2)
+
+        from cloudadultstrm.models import OrganizeStats
+        # Organize notification with moved list > 10 items + quarantine
+        stats = OrganizeStats(moved=12, deleted=3, cleaned_dirs=1, quarantined=1)
+        for i in range(12):
+            stats.events.append(
+                {
+                    "action": "MOVE_OK",
+                    "src": f"/115open/云下载/9KG/JP/A-{i:03d}.mp4",
+                    "dest": f"/115open/media/9KG/9KG_input/JP/A-{i:03d}-LTX.mp4",
+                }
+            )
+        stats.events.append({"action": "UNPARSED", "src": "/115open/云下载/9KG/JP/unknown.mp4"})
+        o_title, o_text, _ = CloudAdultStrm._format_organize_notify(stats, dry_run=False)
+        self.assertEqual(o_title, "115成人STRM管家 · 云端整理")
+        self.assertIn("📦 本次入库文件（12 部）", o_text)
+        self.assertIn("• A-000-LTX.mp4", o_text)
+        self.assertIn("… 等共 12 部", o_text)
+        self.assertIn("⚠️ 待人工确认", o_text)
+
+        # Verify rich_content is passed when NotificationContent is available
+        orig_nc, orig_nb = cas_mod.NotificationContent, cas_mod.NotificationBlock
+        try:
+            cas_mod.NotificationContent = _FakeContent
+            cas_mod.NotificationBlock = _FakeBlock
+            sent = []
+            plugin = CloudAdultStrm()
+            plugin.post_message = lambda **kw: sent.append(kw)
+            plugin.init_plugin({"enabled": True, "notify": True})
+            plugin._send_notify(title, text, blocks=blocks)
+            self.assertEqual(len(sent), 1)
+            self.assertIsInstance(sent[0]["rich_content"], _FakeContent)
+            self.assertEqual(len(sent[0]["rich_content"].blocks), len(blocks))
+        finally:
+            cas_mod.NotificationContent = orig_nc
+            cas_mod.NotificationBlock = orig_nb
+
+    def test_cross_folder_actor_rename_wash_handoff_and_deleter_notify(self):
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore, LtxUpgrader
+
+        class FakeAVdb:
+            def list_ltx_articles(self, ltx_keywords=None):
+                return {"JUR-205": [{"tid": 6424685, "number": "JUR-205", "title": "JUR-205 LTX"}]}
+
+            def list_ltx_downloaded_numbers(self, ltx_keywords=None):
+                return set()
+
+            def submit_download(self, tid, downloader, save_path):
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "in" / "JP"
+            lib_dir = root / "lib" / "JP"
+            in_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+
+            # Old library movie in Japanese actor folder
+            old_dir = lib_dir / "JUR" / "JUR-205 めぐり（藤浦めぐ）,大槻响 2025"
+            old_dir.mkdir(parents=True)
+            old_strm = old_dir / "JUR-205-C.strm"
+            old_strm.write_text(
+                "http://192.168.1.100:18003/?pickcode=old&sha1=AAAA/media/adult/JP/JUR/JUR-205/JUR-205-C.mp4",
+                encoding="utf-8",
+            )
+            old_strm.with_suffix(".nfo").write_text(
+                "<movie><actor><name>藤浦惠</name></actor><premiered>2025-03-24</premiered></movie>",
+                encoding="utf-8",
+            )
+            old_mi = Path(str(old_strm) + ".media-info.json")
+            old_mi.write_text("{}", encoding="utf-8")
+
+            # Real delete candidate in another brand folder (should still delete normally)
+            del_dir = lib_dir / "ABC" / "ABC-777 女优 2026"
+            del_dir.mkdir(parents=True)
+            del_inbox = in_dir / "ABC-777-LTX.strm"
+            del_inbox.write_text(
+                "http://192.168.1.100:18003/?pickcode=del&sha1=CCCC/media/adult/inbox/JP/ABC-777-LTX.mp4",
+                encoding="utf-8",
+            )
+            del_lib = del_dir / "ABC-777-LTX破解.strm"
+            os.link(del_inbox, del_lib)
+
+            rule = ZoneRule(
+                "/115open/云下载/adult/JP",
+                "/115open/media/adult/inbox/JP",
+                str(in_dir),
+                str(lib_dir),
+                "/115media/adult/JP",
+                "JP",
+            )
+            idx = InodeIndex(root / "inode.db")
+            idx.rebuild([rule])
+            store = LtxUpgradeStore(root / "ltx.db")
+            old_cloud = "/115open/media/adult/JP/JUR/JUR-205/JUR-205-C.mp4"
+            new_cloud = "/115open/media/adult/inbox/JP/JUR-205-LTX.mp4"
+            del_cloud = "/115open/media/adult/inbox/JP/ABC-777-LTX.mp4"
+            dav = FakeDAV(
+                {
+                    "/115open/media/adult/JP/JUR/JUR-205": {"is_dir": True, "size": 0},
+                    old_cloud: {"is_dir": False, "size": 5_000_000_000},
+                    "/115open/media/adult/inbox/JP": {"is_dir": True, "size": 0},
+                    new_cloud: {"is_dir": False, "size": 6_800_000_000},
+                    del_cloud: {"is_dir": False, "size": 4_200_000_000},
+                }
+            )
+
+            upgrader = LtxUpgrader(
+                rules=[rule], store=store, index=idx, avdb=FakeAVdb(), dav=dav,
+                dry_run=False, batch_limit=5,
+            )
+            r_sub = upgrader.run()
+            self.assertEqual(r_sub.submitted, 1)
+
+            # Scraper washes into a DIFFERENT sibling folder with translated actor name, leaving old_dir without .strm!
+            old_strm.unlink()
+            new_dir = lib_dir / "JUR" / "JUR-205 藤浦惠,大槻响 2025"
+            new_dir.mkdir(parents=True)
+            new_strm = new_dir / "JUR-205-LTX破解.strm"
+            new_strm.write_text(
+                "http://192.168.1.100:18003/?pickcode=new&sha1=BBBB/media/adult/inbox/JP/JUR-205-LTX.mp4",
+                encoding="utf-8",
+            )
+            new_strm.with_suffix(".nfo").write_text(
+                "<movie>"
+                "<actor><name>藤浦惠</name></actor>"
+                "<actor><name>大槻响</name></actor>"
+                "<premiered>2025-03-24</premiered>"
+                "</movie>",
+                encoding="utf-8",
+            )
+
+            plugin = CloudAdultStrm()
+            sent_notifs = []
+            plugin.post_message = lambda **kw: sent_notifs.append(kw)
+            plugin.init_plugin({"enabled": True, "notify": True, "ltx_enabled": True, "ltx_dry_run": False})
+            plugin._rules = [rule]
+            plugin._index = idx
+            plugin._ltx_store = store
+            plugin._build_dav = lambda: dav
+
+            delete_audits = []
+            deleter = SafeCloudDeleter(
+                rules=[rule], index=idx, dav=dav, dry_run=False,
+                cooldown_seconds=0,
+                audit_fn=lambda rec: delete_audits.append(rec),
+                notify_fn=plugin._send_notify,
+                on_wash_detected=plugin._on_wash_handoff_to_ltx,
+            )
+            res = deleter.handle_delete_event(
+                "/115media/adult/JP/JUR/JUR-205 めぐり（藤浦めぐ）,大槻响 2025/JUR-205-C.strm",
+                async_run=False,
+            )
+            self.assertEqual(res["status"], "HANDED_OFF_TO_LTX")
+            self.assertEqual(len(delete_audits), 0)
+            self.assertEqual(store.get("JUR-205")["status"], "COMPLETED")
+            self.assertNotIn(old_cloud, dav.tree)
+            self.assertIn(new_cloud, dav.tree)
+            self.assertFalse(old_mi.exists())
+            self.assertEqual(len(sent_notifs), 1)
+            self.assertIn("洗版完成（JUR-205）", sent_notifs[0]["title"])
+            self.assertIn("藤浦惠、大槻响", sent_notifs[0]["text"])
+            self.assertIn("2025-03-24", sent_notifs[0]["text"])
+
+            # Genuine deletion with no matching sibling folder MUST still delete cloud file normally
+            del_lib.unlink()
+            res_del = deleter.handle_delete_event(
+                "/115media/adult/JP/ABC/ABC-777 女优 2026/ABC-777-LTX破解.strm",
+                item_name="ABC-777",
+                async_run=False,
+            )
+            self.assertEqual(res_del["status"], "DELETE_OK")
+            self.assertNotIn(del_cloud, dav.tree)
+            self.assertEqual(len(sent_notifs), 2)
+            self.assertIn("🗑️ 清理结果", sent_notifs[1]["text"])
+            self.assertIn("• 已删 115：", sent_notifs[1]["text"])
 
 
 if __name__ == "__main__":
